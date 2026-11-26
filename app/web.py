@@ -520,6 +520,22 @@ async def sync_credit(request: Request, account_id: int = Form(...)):
     return _back(f"/?account={account_id}#account")
 
 
+@app.post("/account/auto-basket")
+def save_auto_basket(request: Request, account_id: int = Form(...), auto_basket: str = Form("")):
+    """«گذاشتن سبد خودکار» on/off for one account (off by default)."""
+    uid = _uid(request)
+    if not uid:
+        return _back("/login")
+    account_id = int(account_id) if str(account_id).isdigit() else 0
+    on = 1 if auto_basket in ("1", "true", "on") else 0
+    with db.tx() as c:
+        acc = c.execute("SELECT id FROM accounts WHERE id = ? AND user_id = ?", (account_id, uid)).fetchone()
+        if not acc:
+            return _back("/", "حساب پیدا نشد.", request)
+        c.execute("UPDATE accounts SET auto_basket = ? WHERE id = ?", (on, account_id))
+    return _back(f"/?account={account_id}#tools", "گذاشتن سبد خودکار " + ("روشن شد." if on else "خاموش شد."), request)
+
+
 @app.post("/account/auto-reserve")
 def save_auto_reserve(
     request: Request,

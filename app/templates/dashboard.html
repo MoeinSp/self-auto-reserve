@@ -340,6 +340,18 @@
     </form>
   </div>
 
+  <div class="card stack" id="auto-basket">
+    <div class="card-title">{{ icon('bolt') }}<h2>گذاشتن سبد خودکار</h2></div>
+    <p class="muted small">۲۰ دقیقه قبل از تمام شدن توزیع هر وعده (ناهار ساعت ۱۴، شام و صبحانه ساعت ۲۰)، اگر غذای رزروشدهٔ امروز هنوز خورده نشده باشد، ربات آن را در سبد غذایی میگذارد تا فروخته شود.</p>
+    <form method="post" action="/account/auto-basket" class="stack">
+      <input type="hidden" name="account_id" value="{{ active_account.id }}">
+      <label class="switch">
+        <input type="checkbox" name="auto_basket" value="1" {% if active_account.auto_basket %}checked{% endif %} data-autosubmit>
+        <span class="switch-ui"></span><span>گذاشتن سبد خودکار</span>
+      </label>
+    </form>
+  </div>
+
   <div class="card stack" id="priorities">
     <div class="card-title">{{ icon('list') }}<h2>اولویت غذاها</h2></div>
     <p class="muted small">در رزرو خودکار، هر روز اولین غذایی که با این فهرست جور باشد انتخاب می‌شود (بالاتر = مهم‌تر). اگر هیچ‌کدام نبود، اولین غذای آن روز. کافی است بخشی از نام را بنویسی، مثلاً «جوجه».</p>

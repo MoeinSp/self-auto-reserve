@@ -38,6 +38,23 @@ WEEK_MENU_AUTO_KEY = "week_menu_auto"  # settings key: date of the last schedule
 CREDIT_LATER_KEY = "credit_later"  # settings key: JSON {account id: [due times]} of scheduled credit reads
 SESSION_IDLE = 15 * 60  # seconds a kept site session is reused after its last run
 CREDIT_LATER = (3600, 12 * 3600)  # after a meal goes in the basket: its sale (and the credit) comes later
+# «گذاشتن سبد خودکار»: when serving of each meal ends (Iran time). 20 minutes before that, a
+# reserved meal of today that hasn't been eaten yet goes in the food basket.
+MEAL_ENDS = {"ناهار": "14:00", "شام": "20:00", "صبحانه": "20:00"}
+AUTO_BASKET_LEAD = 20 * 60  # seconds before the end
+AUTO_BASKET_RETRY = 5 * 60  # seconds before a failed try is repeated (still inside the window)
+
+
+def auto_basket_meals(now) -> list[str]:
+    """Meals whose auto-basket window is open at `now` (an Iran-time datetime): from 20 minutes
+    before the meal's serving ends until it ends."""
+    secs = now.hour * 3600 + now.minute * 60 + now.second
+    out = []
+    for meal, end in MEAL_ENDS.items():
+        h, m = map(int, end.split(":"))
+        if h * 3600 + m * 60 - AUTO_BASKET_LEAD <= secs < h * 3600 + m * 60:
+            out.append(meal)
+    return out
 
 
 def _explain(exc: Exception) -> str:
@@ -91,6 +108,8 @@ class Worker:
         self.menu_auto_tried = 0.0  # time of the last scheduled refresh attempt
         self.login_throttles: dict[str, Throttle] = {}  # student number -> Throttle, for sign-in with site account
         self.auto_reserve_tried: dict[int, float] = {}  # account id -> time of the last scheduled auto-reserve
+        self.auto_basket_tried: dict[tuple, float] = {}  # (account, date, meal) -> time of the last try
+        self.auto_basket_done: set[tuple] = set()  # (account, date, meal) handled today
         self.credit_reading: set[int] = set()  # accounts with a scheduled credit read running
         self.sessions: dict[int, tuple] = {}  # account id -> (logged-in BrowserContext, last use), see _lend_session
         self.session_users: dict[int, int] = {}  # account id -> runs using its kept session right now
@@ -129,6 +148,7 @@ class Worker:
 
                 self._auto_refresh_week_menu()
                 self._due_credit_reads()
+                self._auto_basket()
                 self._drop_idle_sessions()
 
                 # Check weekly auto-reserve on Wednesdays
@@ -618,6 +638,51 @@ class Worker:
             return " · ".join(done + failed)
 
         return self.start_op(user_id, "فروش به سبد غذایی", run, account_id=account_id, key=f"sell:{date}:{meals}")
+
+    def _auto_basket(self) -> None:
+        """«گذاشتن سبد خودکار»: 20 minutes before a meal's serving ends, put today's reserved
+        meal in the basket if the account has it on and the meal hasn't been eaten."""
+        meals = auto_basket_meals(jalali.now_iran())
+        if not meals:
+            return
+        today = jalali.today_str()
+        self.auto_basket_done = {k for k in self.auto_basket_done if k[1] == today}
+        with db.tx() as c:
+            accounts = c.execute(
+                "SELECT id, user_id FROM accounts WHERE auto_basket = 1 AND login_state != 'error'"
+            ).fetchall()
+        for acc in accounts:
+            aid, uid = acc["id"], acc["user_id"]
+            reserved = db.reservations(aid, today).get(today, {})
+            in_basket = db.sales(aid, today).get(today, {})
+            for meal in meals:
+                key = (aid, today, meal)
+                if meal not in reserved or meal in in_basket or key in self.auto_basket_done:
+                    continue
+                if time.time() - self.auto_basket_tried.get(key, 0) < AUTO_BASKET_RETRY:
+                    continue
+                if self.auto_basket(uid, aid, today, meal):
+                    self.auto_basket_tried[key] = time.time()
+
+    def auto_basket(self, user_id: int, account_id: int, date: str, meal: str) -> bool:
+        """Check whether the reserved `meal` of `date` was eaten; if not, put it in the basket."""
+        key = (account_id, date, meal)
+
+        async def run(client: CullinanClient) -> str:
+            info = await client.sale_status(date, meal)
+            if info["state"] == "gone":  # eaten (or no longer sellable): nothing to do
+                self.auto_basket_done.add(key)
+                status = f": {info['status']}" if info["status"] else ""
+                return f"{meal} {date} خورده شده یا قابل فروش نیست؛ در سبد گذاشته نشد{status}"
+            if info["state"] == "reserved":
+                info = await client.sell_to_basket(date, meal)
+            self.auto_basket_done.add(key)
+            line = self._record_sale(account_id, date, meal, info)
+            self._credit_later(account_id)
+            return line
+
+        return self.start_op(user_id, f"گذاشتن سبد خودکار ({meal})", run, account_id=account_id,
+                             key=f"auto-basket:{date}:{meal}")
 
     def save_week_choices(self, user_id: int, account_id: int, changes: dict[str, dict[str, str]]) -> bool:
         """Reserve / change / cancel weekly reservations chosen in the panel, then refresh the table and credit."""

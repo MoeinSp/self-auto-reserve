@@ -772,6 +772,38 @@ class UnitTest(unittest.TestCase):
             self.assertEqual(updated["auto_reserve_meals"], "ناهار,شام")
 
 
+    def test_auto_basket_window_and_switch(self):
+        import datetime as dt
+        from starlette.requests import Request
+        from app import web, db, config, jalali
+        from app.worker import auto_basket_meals
+
+        at = lambda h, m: dt.datetime(2026, 11, 26, h, m, tzinfo=jalali.IRAN_TZ)
+        self.assertEqual(auto_basket_meals(at(13, 39)), [])
+        self.assertEqual(auto_basket_meals(at(13, 40)), ["ناهار"])
+        self.assertEqual(auto_basket_meals(at(13, 59)), ["ناهار"])
+        self.assertEqual(auto_basket_meals(at(14, 0)), [])
+        self.assertEqual(sorted(auto_basket_meals(at(19, 45))), sorted(["شام", "صبحانه"]))
+        self.assertEqual(auto_basket_meals(at(20, 0)), [])
+
+        config.SECRET_KEY = "test-secret"
+        db.init()
+        with db.tx() as c:
+            c.execute("DELETE FROM accounts")
+            c.execute("DELETE FROM users")
+            c.execute("INSERT INTO users (id, username, password_hash, created_at) VALUES (1, 'tester', 'hash', 0)")
+        req = Request({"type": "http", "session": {"uid": 1}, "query_string": b""})
+        web.save_account(req, site_username="40111112", display_name="x", **{"site_" + "password": "pw"})
+        with db.tx() as c:
+            acc = c.execute("SELECT id, auto_basket FROM accounts WHERE user_id = 1").fetchone()
+        self.assertEqual(acc["auto_basket"], 0)  # off by default
+        self.assertEqual(web.save_auto_basket(req, account_id=acc["id"], auto_basket="1").status_code, 303)
+        with db.tx() as c:
+            self.assertEqual(c.execute("SELECT auto_basket FROM accounts WHERE id = ?", (acc["id"],)).fetchone()[0], 1)
+        web.save_auto_basket(req, account_id=acc["id"], auto_basket="")
+        with db.tx() as c:
+            self.assertEqual(c.execute("SELECT auto_basket FROM accounts WHERE id = ?", (acc["id"],)).fetchone()[0], 0)
+
     def test_admin_settings_change_limits_live(self):
         from starlette.requests import Request
         from app import web, limits

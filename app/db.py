@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     auto_reserve INTEGER NOT NULL DEFAULT 0,
     auto_reserve_meals TEXT NOT NULL DEFAULT 'ناهار,شام',
     last_auto_reserve TEXT NOT NULL DEFAULT '',
+    auto_basket INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL DEFAULT 0,
     UNIQUE (user_id, site_username)
 );
@@ -171,6 +172,8 @@ MIGRATIONS = [
     ("accounts", "milk_pref", "TEXT NOT NULL DEFAULT ''"),  # breakfast: '' | plain | flavored
     # Meals of that day the site no longer lets the account change (JSON list).
     ("reservations", "locked", "TEXT NOT NULL DEFAULT '[]'"),
+    # «گذاشتن سبد خودکار»: put an uneaten reserved meal in the basket 20 min before serving ends.
+    ("accounts", "auto_basket", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 # An earlier version created user "admin" with this password, published in the
