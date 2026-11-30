@@ -418,9 +418,47 @@ class FakeSiteTest(unittest.IsolatedAsyncioTestCase):
                 fake_site.MENU[date]["ناهار"].update(after)
                 set_clock(14, 0)
                 await tick(w)
+                self.assertIn("هنوز فروخته نشده", w.ops[1]["message"])
+                self.assertEqual((run()["status"], db.sales(aid, date)[date]["ناهار"]["status"]), ("listed", "listed"))
+                w = worker()  # a restart neither repeats the first look nor forgets the last one
+                set_clock(14, 9)
+                await tick(w)
+                self.assertEqual(w.op_list, {})
+                set_clock(14, 10)
+                await tick(w)
+                await tick(w)
+                self.assertEqual(len(w.op_list[1]), 1)
+                self.assertIn("ساعت 14:10 بررسی شد (پایان مهلت 14:10)", w.ops[1]["message"])
                 self.assertIn("تا پایان مهلت فروخته نشد", w.ops[1]["message"])
                 self.assertEqual((run()["status"], db.sales(aid, date)[date]["ناهار"]["status"]), ("unsold", "unsold"))
                 self.assertEqual(db.reservations(aid, date), {date: {"ناهار": "قیمه"}})
+
+            # Sold in the extra minutes.
+            w = worker()
+            set_clock(13, 45)
+            reset()
+            await tick(w)
+            set_clock(14, 0)
+            await tick(w)
+            fake_site.MENU[date]["ناهار"].update(reserved=None, listed=False)
+            set_clock(14, 10)
+            await tick(w)
+            self.assertEqual((run()["status"], db.sales(aid, date)[date]["ناهار"]["status"]), ("sold", "sold"))
+
+            # Put in the basket in the extra minutes: only the last look; after them, not at all.
+            w = worker()
+            set_clock(14, 4)
+            reset()
+            await tick(w)
+            self.assertEqual(len(w.op_list[1]), 1)
+            self.assertIn("ساعت 14:04 در سبد گذاشته شد (4 دقیقه بعد از 14:00، در مهلت اضافه تا 14:10)", w.ops[1]["message"])
+            set_clock(14, 10)
+            await tick(w)
+            self.assertEqual((len(w.op_list[1]), run()["status"]), (2, "unsold"))
+            reset()
+            w = worker()
+            await tick(w)
+            self.assertEqual((w.op_list, fake_site.SALES), ({}, []))
 
             # Words the bot doesn't know are passed on, never called a sale.
             w = worker()
@@ -428,7 +466,7 @@ class FakeSiteTest(unittest.IsolatedAsyncioTestCase):
             reset()
             await tick(w)
             fake_site.MENU[date]["ناهار"].update(ended=True, listed=False, sale_status="مهلت تمام شده")
-            set_clock(14, 0)
+            set_clock(14, 10)
             await tick(w)
             self.assertIn("متن سایت: مهلت تمام شده", w.ops[1]["message"])
             self.assertEqual((run()["status"], db.sales(aid, date)[date]["ناهار"]["status"]), ("unknown", "listed"))
@@ -581,6 +619,36 @@ class FakeSiteTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(list((config.DATA_DIR / "detours").glob("*.html")))
         finally:
             fake_site.DETOUR["left"] = 0
+            await c.close()
+
+    async def test_forced_unread_messages_are_opened_and_passed_on(self):
+        fake_site.MENU["1405/08/06"] = {"ناهار": {"foods": ["قیمه"], "reserved": "قیمه"}}
+        c = self.client()
+        got = []
+        c.on_message = lambda title, text, date: got.append((title, text, date))
+        try:
+            await c.login()
+            fake_site.FORCED[:] = [
+                {"title": "تعطیلی سلف", "text": "فردا سلف بسته است"},
+                {"title": "قدیمی", "text": "قبلاً خوانده شده", "read": True},
+                {"title": "تغییر ساعت", "text": "شام دیرتر تمام می‌شود"},
+            ]
+            self.assertEqual((await c.sale_status("1405/08/06", "ناهار"))["state"], "reserved")
+            self.assertEqual(fake_site.OPENED, ["تعطیلی سلف", "تغییر ساعت"])  # read ones are left alone
+            self.assertEqual([g[0] for g in got], fake_site.OPENED)
+            self.assertIn("فردا سلف بسته است", got[0][1])
+            self.assertEqual(got[0][2], "1405/09/04 12:00:35")
+
+            # Opening it doesn't help: no endless clicking, and the clear error as before.
+            fake_site.OPENED.clear()
+            fake_site.FORCED[:] = [{"title": "گیر کرده", "text": "x", "stuck": True}]
+            with self.assertRaises(SiteError) as err:
+                await c.sale_status("1405/08/06", "ناهار")
+            self.assertIn("نامه", str(err.exception))
+            self.assertLessEqual(len(fake_site.OPENED), 2)
+        finally:
+            fake_site.FORCED.clear()
+            fake_site.OPENED.clear()
             await c.close()
 
     async def test_ops_queue_per_account_and_run_accounts_in_parallel(self):
@@ -944,9 +1012,10 @@ class UnitTest(unittest.TestCase):
         self.assertEqual(auto_basket_meals(at(13, 39)), [])
         self.assertEqual(auto_basket_meals(at(13, 40)), ["ناهار"])
         self.assertEqual(auto_basket_meals(at(13, 59)), ["ناهار"])
-        self.assertEqual(auto_basket_meals(at(14, 0)), [])
+        self.assertEqual(auto_basket_meals(at(14, 9)), ["ناهار"])  # serving may go on until 14:10
+        self.assertEqual(auto_basket_meals(at(14, 10)), [])
         self.assertEqual(sorted(auto_basket_meals(at(19, 45))), sorted(["شام", "صبحانه"]))
-        self.assertEqual(auto_basket_meals(at(20, 0)), [])
+        self.assertEqual(auto_basket_meals(at(20, 10)), [])
         self.assertEqual((auto_basket_meals(at(13, 29), 30), auto_basket_meals(at(13, 30), 30)), ([], ["ناهار"]))
 
         config.SECRET_KEY = "test-secret"

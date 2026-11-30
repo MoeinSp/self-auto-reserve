@@ -111,7 +111,7 @@ CREATE TABLE IF NOT EXISTS auto_basket_runs (
     -- sold | unsold | cancelled (taken out by the user) | unknown
     status TEXT NOT NULL,
     note TEXT NOT NULL DEFAULT '',
-    ends_at REAL NOT NULL,                -- when serving ends
+    ends_at REAL NOT NULL,                -- when serving usually ends
     listed_at REAL NOT NULL DEFAULT 0,    -- when it was put in the basket
     checked_at REAL NOT NULL DEFAULT 0,   -- when the result was read
     tries INTEGER NOT NULL DEFAULT 0,     -- result checks started
@@ -193,6 +193,8 @@ MIGRATIONS = [
     # before serving ends.
     ("accounts", "auto_basket", "INTEGER NOT NULL DEFAULT 0"),
     ("accounts", "auto_basket_lead", "INTEGER NOT NULL DEFAULT 20"),
+    # First look at the result, at the usual end (0 = none yet); the last one is 10 minutes later.
+    ("auto_basket_runs", "first_check_at", "REAL NOT NULL DEFAULT 0"),
 ]
 
 # An earlier version created user "admin" with this password, published in the
@@ -520,6 +522,15 @@ def finish_auto_run(account_id: int, date: str, meal: str, status: str, note: st
             "UPDATE auto_basket_runs SET status = ?, note = ?, checked_at = ? "
             "WHERE account_id = ? AND date = ? AND meal = ?",
             (status, note, time.time(), account_id, date, meal),
+        )
+
+
+def first_auto_check(account_id: int, date: str, meal: str) -> None:
+    """Not sold at the usual end: the last look comes later, with its own tries."""
+    with tx() as c:
+        c.execute(
+            "UPDATE auto_basket_runs SET first_check_at = ?, tries = 0 WHERE account_id = ? AND date = ? AND meal = ?",
+            (time.time(), account_id, date, meal),
         )
 
 

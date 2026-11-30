@@ -343,7 +343,7 @@
 
   <div class="card stack" id="auto-basket">
     <div class="card-title">{{ icon('bolt') }}<h2>گذاشتن سبد خودکار</h2></div>
-    <p class="muted small">قبل از پایان توزیع هر وعده ({% for m, end in MEAL_ENDS.items() %}{{ m }} {{ end }}{% if not loop.last %}، {% endif %}{% endfor %})، اگر غذای رزروشدهٔ امروز خورده نشده باشد، ربات آن را در سبد غذایی می‌گذارد. سر ساعت پایان هم یک بار نتیجه را بررسی و ثبت می‌کند.</p>
+    <p class="muted small">قبل از پایان توزیع هر وعده ({% for m, end in MEAL_ENDS.items() %}{{ m }} {{ end }}{% if not loop.last %}، {% endif %}{% endfor %})، اگر غذای رزروشدهٔ امروز خورده نشده باشد، ربات آن را در سبد غذایی می‌گذارد. سر ساعت پایان نتیجه را بررسی می‌کند و چون توزیع گاهی {{ MEAL_GRACE }} دقیقه بیشتر طول می‌کشد، اگر فروخته نشده بود {{ MEAL_GRACE }} دقیقه بعد هم یک بار دیگر بررسی و نتیجهٔ نهایی را ثبت می‌کند.</p>
     <form method="post" action="/account/auto-basket" class="stack">
       <input type="hidden" name="account_id" value="{{ active_account.id }}">
       <label class="switch">
@@ -367,8 +367,10 @@
           <span>
             {%- if r.status == 'skipped' %}در سبد گذاشته نشد{% if r.note %}: {{ r.note }}{% endif %}
             {%- else %}
-            {%- if r.listed_at %}ساعت {{ r.listed_at|hm }} در سبد گذاشته شد ({{ ((r.ends_at - r.listed_at) / 60)|round|int }} دقیقه قبل از پایان){% else %}از قبل در سبد بود{% endif %} ·
-            {% if r.status == 'listed' %}نتیجه ساعت {{ r.ends_at|hm }} بررسی می‌شود
+            {%- if r.listed_at %}ساعت {{ r.listed_at|hm }} در سبد گذاشته شد ({% if r.listed_at < r.ends_at %}{{ ((r.ends_at - r.listed_at) / 60)|round|int }} دقیقه قبل از پایان{% else %}در مهلت اضافه، بعد از {{ r.ends_at|hm }}{% endif %}){% else %}از قبل در سبد بود{% endif %} ·
+            {% set last = (r.ends_at + MEAL_GRACE * 60)|hm %}
+            {%- if r.status == 'listed' and r.first_check_at %} ساعت {{ r.first_check_at|hm }} هنوز فروخته نشده بود؛ آخرین بررسی ساعت {{ last }}
+            {%- elif r.status == 'listed' %} نتیجه {% if r.listed_at < r.ends_at %}ساعت {{ r.ends_at|hm }} و در صورت نیاز {{ last }}{% else %}ساعت {{ last }}{% endif %} بررسی می‌شود
             {%- else %}{{ {'sold': 'فروخته شد', 'unsold': 'فروخته نشد', 'cancelled': 'از سبد برداشته شد', 'unknown': 'نتیجه معلوم نشد'}[r.status] }}
             {%- if r.status == 'unknown' and r.note %}: {{ r.note }}{% endif %} (بررسی {{ r.checked_at|hm }}){% endif %}
             {%- endif %}

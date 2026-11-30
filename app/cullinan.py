@@ -77,6 +77,22 @@ LONG_REQUEST = 2.5  # seconds; see _postback
 # Sometimes the site sends a signed-in user to another page first (e.g. the messages page,
 # «مدیریت نامه‌ها» / «نامهٔ جدید»). The wanted page is requested again this many times.
 DETOUR_RETRIES = 2
+# With unread messages the site sends every page to MyMessage.aspx?ForceReadMsgs=... until they
+# are opened. Each row has an open button; a closed-envelope icon (MsgClose) means unread.
+FORCED_MESSAGES = "forcereadmsgs"
+MESSAGE_TEXT = "#cphMain_pMessage, [id$='pMessage']"
+MAX_FORCED_MESSAGES = 10  # opened per page request
+UNREAD_MESSAGE_JS = r"""
+() => {
+  for (const tr of document.querySelectorAll('[id$="grdContent"] tr')) {
+    const button = tr.querySelector('input[id*="imgbtnMessageText"]');
+    if (!button || !tr.querySelector('img[src*="MsgClose" i]')) continue;
+    const cell = i => (tr.cells[i] ? tr.cells[i].innerText : '').trim();
+    return {id: button.id, title: cell(1), date: cell(3), time: cell(4)};
+  }
+  return null;
+}
+"""
 WRONG_PASSWORD_HINTS = ("رمز", "کلمه عبور", "نام کاربری")
 ERROR_HINTS = ("خطا", "ناموفق", "کافی نیست", "موجود نیست", "امکان", "مجاز نیست", "error")
 
@@ -220,6 +236,8 @@ class CullinanClient:
         # close() then leaves it open, and the next run skips the login while it's valid.
         self.keep_context = False
         self.step: Callable[[str], None] = lambda text: None  # live progress for the panel
+        # Called with (title, text, date) of each forced message the bot opened, so it isn't missed.
+        self.on_message: Callable[[str, str, str], None] = lambda title, text, date: None
 
     async def _new_context(self) -> BrowserContext:
         context = await self.browser.new_context(locale="fa-IR", viewport={"width": 1366, "height": 900})
@@ -495,6 +513,8 @@ class CullinanClient:
                 return page
             # e.g. the messages page after signing in: ask for the wanted page again.
             log.info("asked for %s, the site showed %s; asking again", path, page.url.split("?")[0])
+            if FORCED_MESSAGES in page.url.lower():
+                await self._read_forced_messages(page)
             self.step("سلف صفحهٔ دیگری (مثلاً نامه‌ها) را نشان داد؛ دوباره باز می‌کنم…")
             page = await self._goto(url, step=True)
         if not self._at(page, path):
@@ -505,6 +525,28 @@ class CullinanClient:
                 "(احتمالاً نامهٔ خوانده‌نشده). یک بار در سایت سلف وارد شو و نامه‌ها را ببین، بعد دوباره امتحان کن."
             )
         return page
+
+    async def _read_forced_messages(self, page: Page) -> int:
+        """Open the unread messages the site insists on (and only those), handing each one to
+        on_message. Stops if opening one doesn't mark it as read."""
+        url, seen = page.url, None
+        for count in range(MAX_FORCED_MESSAGES):
+            item = await page.evaluate(UNREAD_MESSAGE_JS)
+            key = item and (item["title"], item["date"], item["time"])
+            if not item or key == seen:
+                return count
+            seen = key
+            self.step(f"خواندن نامهٔ سلف: «{norm(item['title'])}»…")
+            await self.throttle.wait(step=True)
+            # A script click: the page's own dialog or alert box may cover the button.
+            await self._postback(page, lambda: page.locator(f"#{item['id']}").evaluate("el => el.click()"))
+            box = page.locator(MESSAGE_TEXT).first
+            text = (await box.text_content() or "").strip() if await box.count() else ""
+            self.on_message(norm(item["title"]), norm(text), f"{item['date']} {item['time']}".strip())
+            page = await self._goto(url, step=True)  # the list again, without the dialog
+            if FORCED_MESSAGES not in page.url.lower():
+                return count + 1
+        return MAX_FORCED_MESSAGES
 
     async def _rows(self, page: Page, table: str) -> list[dict] | None:
         return await page.evaluate(READ_ROWS_JS, table)

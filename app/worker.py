@@ -40,7 +40,10 @@ SESSION_IDLE = 15 * 60  # seconds a kept site session is reused after its last r
 CREDIT_LATER = (3600, 12 * 3600)  # after a meal goes in the basket: its sale (and the credit) comes later
 # «گذاشتن سبد خودکار»: when serving of each meal ends (Iran time). Some minutes before that
 # (set per account), a reserved meal of today that hasn't been eaten goes in the food basket;
-# when serving ends, its result is looked at once.
+# when serving ends, its result is looked at. Serving sometimes goes on for MEAL_GRACE more
+# minutes (14:10, 20:10): until then a meal can still be put in the basket, and one that
+# wasn't sold at the usual end is looked at once more.
+MEAL_GRACE = 10
 MEAL_ENDS = {"ناهار": "14:00", "شام": "20:00", "صبحانه": "20:00"}
 AUTO_BASKET_LEAD = 20  # default minutes before the end
 AUTO_BASKET_LEAD_RANGE = (10, 180)
@@ -49,15 +52,16 @@ AUTO_BASKET_CHECKS = 3  # failed result checks before giving up
 
 
 def meal_end(now, meal: str):
-    """When serving of `meal` ends on the day of `now` (an Iran-time datetime)."""
+    """When serving of `meal` usually ends on the day of `now` (an Iran-time datetime)."""
     h, m = map(int, MEAL_ENDS[meal].split(":"))
     return now.replace(hour=h, minute=m, second=0, microsecond=0)
 
 
 def auto_basket_meals(now, lead: int = AUTO_BASKET_LEAD) -> list[str]:
     """Meals whose auto-basket window is open at `now` (an Iran-time datetime): from `lead`
-    minutes before the meal's serving ends until it ends."""
-    return [meal for meal in MEAL_ENDS if 0 < (meal_end(now, meal) - now).total_seconds() <= lead * 60]
+    minutes before the meal's serving usually ends until MEAL_GRACE minutes after that."""
+    return [meal for meal in MEAL_ENDS
+            if -MEAL_GRACE * 60 < (meal_end(now, meal) - now).total_seconds() <= lead * 60]
 
 
 def _explain(exc: Exception) -> str:
@@ -236,11 +240,16 @@ class Worker:
             db.log(user_id, f"کپچای حساب «{acc_label}» خوانده نشد؛ لطفاً در پنل واردش کن", "warn")
             return await captcha.manual.ask(user_id, png)
 
+        def on_message(title: str, text: str, date: str) -> None:
+            db.log(user_id, f"✉️ نامهٔ سلف برای «{acc_label}» ({date}) باز شد: «{title}» {text[:1500]}".strip(), "warn")
+
         throttle = self.throttle(account_id)
-        return CullinanClient(
+        client = CullinanClient(
             self.browser, acc["site_username"], security.decrypt(acc["site_password_enc"]),
             throttle.lane() if own_lane else throttle, solve,
         )
+        client.on_message = on_message
+        return client
 
     # ---------------------------------------------------- kept site sessions
     # All runs of an account (on-demand operations and basket jobs) share its logged-in
@@ -684,10 +693,12 @@ class Worker:
         """Check whether the reserved `meal` of `date` (today) was eaten; if not, put it in the basket."""
         end = meal_end(jalali.now_iran(), meal)
         ends_at = end.timestamp()
+        last_at = ends_at + MEAL_GRACE * 60
+        last = jalali.format_hm(last_at)
 
         async def run(client: CullinanClient) -> str:
-            if time.time() >= ends_at:  # it waited too long in the queue
-                raise SiteError(f"مهلت {meal} (ساعت {end:%H:%M}) تمام شد؛ در سبد گذاشته نشد")
+            if time.time() >= last_at:  # it waited too long in the queue
+                raise SiteError(f"مهلت {meal} (ساعت {last}) تمام شد؛ در سبد گذاشته نشد")
             info = await client.sell_to_basket(date, meal, skip_unsellable=True)
             if info["state"] != "listed" and not info.get("placed"):
                 why = info["status"] or "سایت اجازهٔ فروش نمی‌دهد"
@@ -700,26 +711,37 @@ class Worker:
             line = self._record_sale(account_id, date, meal, info)
             self._credit_later(account_id)
             if not placed:
-                return f"{line} (از قبل در سبد بود؛ نتیجه ساعت {end:%H:%M} بررسی می‌شود)"
-            left = max(0, round((ends_at - at) / 60))
-            return (f"ساعت {jalali.format_hm(at)} در سبد گذاشته شد ({left} دقیقه مانده به پایان مهلت {end:%H:%M}): "
-                    f"{line}. نتیجه ساعت {end:%H:%M} بررسی می‌شود")
+                return f"{line} (از قبل در سبد بود؛ آخرین بررسی نتیجه ساعت {last})"
+            left = round((ends_at - at) / 60)
+            if at < ends_at:
+                when = f"{left} دقیقه مانده به پایان مهلت {end:%H:%M}"
+                checks = f"نتیجه ساعت {end:%H:%M} و اگر فروخته نشده بود دوباره ساعت {last} بررسی می‌شود"
+            else:
+                when = f"{-left} دقیقه بعد از {end:%H:%M}، در مهلت اضافه تا {last}"
+                checks = f"نتیجه ساعت {last} بررسی می‌شود"
+            return f"ساعت {jalali.format_hm(at)} در سبد گذاشته شد ({when}): {line}. {checks}"
 
         return self.start_op(user_id, f"گذاشتن سبد خودکار ({meal})", run, account_id=account_id,
                              key=f"auto-basket:{date}:{meal}")
 
     def _auto_basket_results(self) -> None:
-        """When serving ends, look once at the result of every meal put in the basket
-        automatically (a failed look is repeated a few times, then given up)."""
+        """Look at the result of every meal put in the basket automatically: when serving
+        usually ends and, if it wasn't sold, once more MEAL_GRACE minutes later (a failed look
+        is repeated a few times, then given up). Meals put in after the usual end are only
+        looked at the second time."""
+        now, grace = time.time(), MEAL_GRACE * 60
         with db.tx() as c:
             rows = c.execute(
                 "SELECT r.*, a.user_id FROM auto_basket_runs r JOIN accounts a ON a.id = r.account_id "
-                "WHERE r.status = 'listed' AND r.ends_at <= ? AND a.login_state != 'error'", (time.time(),)
+                "WHERE r.status = 'listed' AND a.login_state != 'error' AND (r.ends_at + ? <= ? OR "
+                "(r.ends_at <= ? AND r.first_check_at = 0 AND r.listed_at < r.ends_at))", (grace, now, now)
             ).fetchall()
         for row in rows:
             uid, aid, date, meal = row["user_id"], row["account_id"], row["date"], row["meal"]
             label = f"نتیجهٔ سبد خودکار ({meal} {date})"
-            op_key, key = f"auto-basket-result:{date}:{meal}", ("result", aid, date, meal)
+            op_key = f"auto-basket-result:{date}:{meal}"
+            # The last look has its own spacing: a first look at 14:00 never delays it.
+            key = ("last" if row["first_check_at"] else "result", aid, date, meal)
             sale = db.sales(aid, date).get(date, {}).get(meal)
             if not sale:  # the user took it out (or bought the meal again) meanwhile
                 db.finish_auto_run(aid, date, meal, "cancelled", "پیش از پایان مهلت از سبد برداشته شد")
@@ -727,6 +749,8 @@ class Worker:
                 db.finish_auto_run(aid, date, meal, "sold")
                 db.log(uid, f"{label}: «{sale['food'] or meal}» فروخته شد", "success")
             elif self._may_try(key) and not self._op_pending(uid, aid, op_key):
+                if row["tries"] >= AUTO_BASKET_CHECKS and now < row["ends_at"] + grace:
+                    continue  # e.g. after restarts: no more looks before the last one is due
                 if row["tries"] >= AUTO_BASKET_CHECKS:
                     db.finish_auto_run(aid, date, meal, "unknown", "سایت جواب نداد")
                     db.log(uid, f"{label}: بعد از {row['tries']} بار تلاش معلوم نشد؛ در سایت سلف ببین", "warn")
@@ -736,12 +760,17 @@ class Worker:
 
     def auto_basket_result(self, user_id: int, account_id: int, date: str, meal: str,
                            ends_at: float, op_key: str) -> bool:
-        """Read and store how the automatic sale of `meal` ended; the tables show it too."""
+        """Read and store how the automatic sale of `meal` ended; the tables show it too.
+        Before the last look only a sale is final."""
+        last_at = ends_at + MEAL_GRACE * 60
+
         async def run(client: CullinanClient) -> str:
+            final = time.time() >= last_at
             info = await client.sale_status(date, meal)
             before = db.sales(account_id, date).get(date, {}).get(meal) or {}
             food = info["food"] or before.get("food") or meal
-            head = f"ساعت {jalali.format_hm(time.time())} بررسی شد (پایان مهلت {jalali.format_hm(ends_at)}): «{food}» ({meal} {date})"
+            head = (f"ساعت {jalali.format_hm(time.time())} بررسی شد (پایان مهلت {jalali.format_hm(last_at if final else ends_at)}): "
+                    f"«{food}» ({meal} {date})")
             if not before:  # taken out while this waited in the queue
                 db.finish_auto_run(account_id, date, meal, "cancelled", "پیش از پایان مهلت از سبد برداشته شد")
                 return f"{head} پیش‌تر از سبد برداشته شده بود"
@@ -754,6 +783,11 @@ class Worker:
                     log.warning("credit read after a sale failed (account %s): %s", account_id, exc)
                     credit = ""
                 return f"{head} فروخته شد ✓" + (f" · اعتبار جدید: {credit}" if credit else "")
+            if not final:
+                db.first_auto_check(account_id, date, meal)
+                db.save_sale(account_id, date, meal, before["status"], food, info["price"], info["status"])
+                return (f"{head} هنوز فروخته نشده؛ توزیع گاهی تا {jalali.format_hm(last_at)} ادامه دارد، "
+                        f"ساعت {jalali.format_hm(last_at)} دوباره بررسی می‌شود")
             if info["state"] in ("listed", "reserved") or "رزرو شده" in info["status"]:
                 db.save_sale(account_id, date, meal, "unsold", food, info["price"], info["status"])
                 db.finish_auto_run(account_id, date, meal, "unsold", info["status"])

@@ -19,7 +19,7 @@ from . import captcha, config, db, jalali, limits, security
 from .text import norm, parse_foods
 from .cullinan import LoginFailed
 from .ratelimit import RateLimited
-from .worker import AUTO_BASKET_LEAD_RANGE, MEAL_ENDS, PAYMENT_SESSIONS, worker
+from .worker import AUTO_BASKET_LEAD_RANGE, MEAL_ENDS, MEAL_GRACE, PAYMENT_SESSIONS, worker
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 HERE = Path(__file__).parent
@@ -31,7 +31,8 @@ templates.env.filters["num"] = lambda x: f"{float(x or 0):g}"  # 20.0 -> 20, 1.5
 MEALS = ["", "صبحانه", "ناهار", "شام"]
 IN_QUEUE = "همین کار الان در صف یا در حال انجام است."
 STATUS_FA = {"active": "در حال پیگیری", "done": "خریداری شد", "stopped": "متوقف", "failed": "ناموفق"}
-templates.env.globals.update(MEALS=MEALS, STATUS_FA=STATUS_FA, LEAD_RANGE=AUTO_BASKET_LEAD_RANGE, MEAL_ENDS=MEAL_ENDS)
+templates.env.globals.update(MEALS=MEALS, STATUS_FA=STATUS_FA, LEAD_RANGE=AUTO_BASKET_LEAD_RANGE, MEAL_ENDS=MEAL_ENDS,
+                             MEAL_GRACE=MEAL_GRACE)
 
 
 @asynccontextmanager

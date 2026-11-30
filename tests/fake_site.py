@@ -23,6 +23,11 @@ state = {"basket_loads": 0}
 # sometimes after signing in); tests set it. -1 = always.
 DETOUR = {"left": 0}
 MESSAGES_PATH = "/Message/MessageManagement.aspx"
+# Forced messages: while one is unread, every page goes to FORCED_PATH (like the real site).
+# {"title", "text", "read", "stuck" (opening it doesn't mark it read)}; OPENED logs the titles.
+FORCED: list[dict] = []
+OPENED: list[str] = []
+FORCED_PATH = "/MyCullinan/MyMessage.aspx"
 
 app = FastAPI()
 
@@ -68,7 +73,31 @@ def messages(request: Request):
       <textarea name="body"></textarea><input type="submit" id="cphMain_btnSend" value="ارسال"></form>{LONG_POLL}</body></html>""")
 
 
+@app.api_route(FORCED_PATH, methods=["GET", "POST"])
+async def forced_messages(request: Request):
+    text = ""
+    if request.method == "POST":
+        form = await request.form()
+        for n, m in enumerate(FORCED):
+            if f"open{n}.x" in form or f"open{n}" in form:
+                OPENED.append(m["title"])
+                m["read"] = m.get("read") or not m.get("stuck")
+                text = m["text"]
+    rows = "".join(f"""<tr><td>{n + 1}</td><td>{m['title']}</td>
+      <td><input type="image" id="cphMain_grdContent_imgbtnMessageText_{n}" name="open{n}" src="../Images/Icon/MessageText.png"></td>
+      <td>1405/09/04</td><td>12:0{n}:35</td><td><img src="../Images/Icon/{'MsgOpen' if m.get('read') else 'MsgClose'}.png"></td>
+      <td>-</td><td>-</td></tr>""" for n, m in enumerate(FORCED))
+    # The alert covers the page, so a real mouse click wouldn't reach the buttons.
+    return HTMLResponse(f"""<html><body>{PROFILE_SNIPPET}
+      <div style="position:fixed;inset:0;z-index:9" id="cphMain_alertBoxValue">نامه‌ها را بخوانید</div>
+      <form method="post" action="?ForceReadMsgs=2"><table id="cphMain_grdContent"><tr><th>ردیف</th></tr>{rows}</table>
+      <input type="submit" id="cphMain_btnNewMessage" name="new" value="نامه جدید"></form>
+      <div id="dialog-message"><p id="cphMain_pMessage">{text}</p></div>{LONG_POLL}</body></html>""")
+
+
 def _detour(request: Request):
+    if request.method == "GET" and any(not m.get("read") for m in FORCED):
+        return RedirectResponse(f"{FORCED_PATH}?ForceReadMsgs=2", 302)
     if request.method != "GET" or DETOUR["left"] == 0:
         return None
     if DETOUR["left"] > 0:

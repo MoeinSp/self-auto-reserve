@@ -22,6 +22,11 @@ FastAPI, Playwright, SQLite. See README.md (Persian) for architecture.
 - If the site shows another page than the one requested (e.g. the messages
   page after sign-in), `CullinanClient._open` asks again and, failing that,
   saves the page under `DATA_DIR/detours/` for tuning selectors.
+  Forced unread messages (`MyMessage.aspx?ForceReadMsgs=`) are opened first
+  (unread ones only) and their text goes to the user's log; never send/delete any.
+- Serving usually ends at `MEAL_ENDS` but sometimes `MEAL_GRACE` minutes later:
+  auto-basket results are looked at then, and once more after the grace (only a
+  sale is final before that). Don't poll.
 
 ## Conventions
 - Communicate with the user in Persian (Farsi); keep code, identifiers and commit messages in English.

@@ -11,4 +11,9 @@ services:
       - ./dumps:/app/dumps
     shm_size: 512mb # Chromium needs more than Docker's default 64 MB
     init: true
+    logging: # keep the container's log small; reading a huge one slows the whole server
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
