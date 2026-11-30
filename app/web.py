@@ -19,18 +19,19 @@ from . import captcha, config, db, jalali, limits, security
 from .text import norm, parse_foods
 from .cullinan import LoginFailed
 from .ratelimit import RateLimited
-from .worker import PAYMENT_SESSIONS, worker
+from .worker import AUTO_BASKET_LEAD_RANGE, MEAL_ENDS, PAYMENT_SESSIONS, worker
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 HERE = Path(__file__).parent
 templates = Jinja2Templates(directory=HERE / "templates")
 templates.env.filters["ts"] = jalali.format_ts
+templates.env.filters["hm"] = jalali.format_hm
 templates.env.filters["num"] = lambda x: f"{float(x or 0):g}"  # 20.0 -> 20, 1.5 -> 1.5
 
 MEALS = ["", "صبحانه", "ناهار", "شام"]
 IN_QUEUE = "همین کار الان در صف یا در حال انجام است."
 STATUS_FA = {"active": "در حال پیگیری", "done": "خریداری شد", "stopped": "متوقف", "failed": "ناموفق"}
-templates.env.globals.update(MEALS=MEALS, STATUS_FA=STATUS_FA)
+templates.env.globals.update(MEALS=MEALS, STATUS_FA=STATUS_FA, LEAD_RANGE=AUTO_BASKET_LEAD_RANGE, MEAL_ENDS=MEAL_ENDS)
 
 
 @asynccontextmanager
@@ -304,7 +305,8 @@ async def dashboard(request: Request):  # async: it may start a background op
         min_job_interval=config.MIN_JOB_INTERVAL, statuses=statuses,
         op=worker.ops.get(uid), ops=worker.user_ops(uid), now=time.time(), lock_days=jalali.LOCK_DAYS,
         week_menu=db.week_menu(jalali.today_str()), menu_at=menu_at,
-        res_days=res_days, reserved_all=reserved_all, all_menu=all_menu, sales=sales, locks=locks, basket_bought=basket_bought, NO_RESERVE=NO_RESERVE,
+        res_days=res_days, reserved_all=reserved_all, all_menu=all_menu, sales=sales, locks=locks,
+        auto_runs=db.auto_runs(active_account["id"]) if has_acc else [], basket_bought=basket_bought, NO_RESERVE=NO_RESERVE,
         reserved={d: m for d, m in reserved_all.items() if d >= jalali.today_str()},
         known_foods=_known_foods(all_menu),
         menu_refreshing=worker.menu_refreshing,
@@ -521,19 +523,30 @@ async def sync_credit(request: Request, account_id: int = Form(...)):
 
 
 @app.post("/account/auto-basket")
-def save_auto_basket(request: Request, account_id: int = Form(...), auto_basket: str = Form("")):
-    """«گذاشتن سبد خودکار» on/off for one account (off by default)."""
+def save_auto_basket(
+    request: Request, account_id: int = Form(...), auto_basket: str = Form(""), lead: str = Form("")
+):
+    """«گذاشتن سبد خودکار» of one account: on/off (off by default) and how many minutes before
+    serving ends."""
     uid = _uid(request)
     if not uid:
         return _back("/login")
     account_id = int(account_id) if str(account_id).isdigit() else 0
     on = 1 if auto_basket in ("1", "true", "on") else 0
+    low, high = AUTO_BASKET_LEAD_RANGE
+    lead = norm(lead).strip()
+    if lead and not (lead.isdigit() and low <= int(lead) <= high):
+        return _back(f"/?account={account_id}#reserves", f"زمان را بین {low} تا {high} دقیقه بنویس.", request)
     with db.tx() as c:
-        acc = c.execute("SELECT id FROM accounts WHERE id = ? AND user_id = ?", (account_id, uid)).fetchone()
+        acc = c.execute(
+            "SELECT id, auto_basket_lead FROM accounts WHERE id = ? AND user_id = ?", (account_id, uid)
+        ).fetchone()
         if not acc:
             return _back("/", "حساب پیدا نشد.", request)
-        c.execute("UPDATE accounts SET auto_basket = ? WHERE id = ?", (on, account_id))
-    return _back(f"/?account={account_id}#tools", "گذاشتن سبد خودکار " + ("روشن شد." if on else "خاموش شد."), request)
+        minutes = int(lead) if lead else acc["auto_basket_lead"]
+        c.execute("UPDATE accounts SET auto_basket = ?, auto_basket_lead = ? WHERE id = ?", (on, minutes, account_id))
+    flash = f"گذاشتن سبد خودکار روشن است: {minutes} دقیقه قبل از پایان هر وعده." if on else "گذاشتن سبد خودکار خاموش است."
+    return _back(f"/?account={account_id}#reserves", flash, request)
 
 
 @app.post("/account/auto-reserve")

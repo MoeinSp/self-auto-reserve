@@ -314,6 +314,168 @@ class FakeSiteTest(unittest.IsolatedAsyncioTestCase):
         # One save per meal and week: lunch of the 10th and 11th went in one press.
         self.assertEqual(sorted(fake_site.WEEK_SAVES), [("1405/08/03", "شام"), ("1405/08/10", "ناهار"), ("1405/08/11", "ناهار")])
 
+    async def test_sale_state_needs_the_sites_words(self):
+        day = fake_site.MENU["1405/08/06"] = {"ناهار": {"foods": ["قیمه"], "reserved": "قیمه", "eaten": True}}
+        c = self.client()
+        self.assertEqual((await c.sale_status("1405/08/06", "ناهار"))["state"], "closed")
+        self.assertEqual((await c.sell_to_basket("1405/08/06", "ناهار", skip_unsellable=True))["status"], "خورده شده")
+        # Buttons gone after serving ended: still waiting / still reserved, not sold.
+        day["ناهار"] = {"foods": ["قیمه"], "reserved": "قیمه", "listed": True, "ended": True}
+        self.assertEqual((await c.sale_status("1405/08/06", "ناهار"))["state"], "listed")
+        with self.assertRaises(SiteError):
+            await c.cancel_sale("1405/08/06", "ناهار")
+        day["ناهار"]["listed"] = False
+        self.assertEqual((await c.sale_status("1405/08/06", "ناهار"))["state"], "closed")
+        self.assertEqual((await c.sale_status("1405/08/06", "شام"))["state"], "gone")
+        await c.close()
+        self.assertEqual(fake_site.SALES, [])
+
+    async def test_auto_basket_lists_then_checks_once_when_serving_ends(self):
+        import datetime as dt
+        from unittest import mock
+
+        from app import jalali
+        from app.worker import Worker
+
+        date = "1405/08/06"
+        at = lambda h, m: dt.datetime(2026, 10, 28, h, m, tzinfo=jalali.IRAN_TZ)
+        with db.tx() as conn:
+            conn.execute("INSERT OR IGNORE INTO users (id, username, password_hash, created_at) VALUES (1, 'u', 'x$y', 0)")
+            conn.execute("UPDATE accounts SET auto_basket = 0")
+            aid = conn.execute(
+                "INSERT INTO accounts (user_id, site_username, site_password_enc, auto_basket, auto_basket_lead) "
+                "VALUES (1, 'auto-basket', 'e', 1, 30)").lastrowid
+        self.throttle.logins_per_hour = 0  # every "restart" below signs in again (test only)
+        clock = [at(13, 29)]
+
+        def worker():
+            w = Worker()
+            w.browser = self.browser
+            w.client_for = lambda *a, **k: self.client()
+            return w
+
+        async def tick(w):
+            w._auto_basket()
+            w._auto_basket_results()
+            while w.busy(1):
+                await asyncio.sleep(0.05)
+            for op in w.op_list.get(1, []):
+                self.assertEqual(op["state"], "ok", op["message"])
+
+        def run():
+            return next(r for r in db.auto_runs(aid) if r["date"] == date and r["meal"] == "ناهار")
+
+        def reset(**lunch):
+            with db.tx() as conn:
+                conn.execute("DELETE FROM auto_basket_runs WHERE account_id = ?", (aid,))
+                conn.execute("DELETE FROM basket_sales WHERE account_id = ?", (aid,))
+            fake_site.SALES.clear()
+            fake_site.MENU[date] = {"ناهار": {"foods": ["قیمه"], "reserved": "قیمه", **lunch}}
+            db.save_reservations(aid, {date: {"صبحانه": "", "ناهار": "قیمه", "شام": ""}})
+
+        real_time = time.time
+        offset = [0.0]  # moves the clock of app code along with `clock`
+
+        def set_clock(h, m):
+            clock[0] = at(h, m)
+            offset[0] = clock[0].timestamp() - real_time()
+
+        with mock.patch.object(jalali, "now_iran", lambda: clock[0]), \
+                mock.patch("time.time", lambda: real_time() + offset[0]):
+            set_clock(13, 29)
+            reset()
+            w = worker()
+            await tick(w)
+            self.assertEqual(w.op_list, {})  # 31 minutes left: too early for a lead of 30
+            set_clock(13, 30)
+            await tick(w)
+            op = w.ops[1]
+            self.assertEqual(op["state"], "ok", op["message"])
+            self.assertIn("ساعت 13:30 در سبد گذاشته شد (30 دقیقه مانده به پایان مهلت 14:00)", op["message"])
+            self.assertEqual((run()["status"], fake_site.SALES), ("listed", [(date, "ناهار")]))
+
+            # A restart neither lists again nor forgets the check; it runs at 14:00, once.
+            w = worker()
+            set_clock(13, 59)
+            await tick(w)
+            self.assertEqual(w.op_list, {})
+            fake_site.MENU[date]["ناهار"].update(reserved=None, listed=False)  # someone bought it
+            set_clock(14, 0)
+            await tick(w)
+            await tick(w)
+            self.assertEqual(len(w.op_list[1]), 1)
+            self.assertIn("ساعت 14:00 بررسی شد (پایان مهلت 14:00): «قیمه»", w.ops[1]["message"])
+            self.assertIn("فروخته شد ✓ · اعتبار جدید: 3,345,000", w.ops[1]["message"])
+            self.assertEqual((run()["status"], db.sales(aid, date)[date]["ناهار"]["status"]), ("sold", "sold"))
+            self.assertEqual(db.reservations(aid, date), {})
+
+            # Nobody bought it, and the site took its buttons away: unsold, and still reserved.
+            for after in ({"ended": True}, {"ended": True, "listed": False}, {}):
+                w = worker()
+                set_clock(13, 45)
+                reset()
+                await tick(w)
+                fake_site.MENU[date]["ناهار"].update(after)
+                set_clock(14, 0)
+                await tick(w)
+                self.assertIn("تا پایان مهلت فروخته نشد", w.ops[1]["message"])
+                self.assertEqual((run()["status"], db.sales(aid, date)[date]["ناهار"]["status"]), ("unsold", "unsold"))
+                self.assertEqual(db.reservations(aid, date), {date: {"ناهار": "قیمه"}})
+
+            # Words the bot doesn't know are passed on, never called a sale.
+            w = worker()
+            set_clock(13, 45)
+            reset()
+            await tick(w)
+            fake_site.MENU[date]["ناهار"].update(ended=True, listed=False, sale_status="مهلت تمام شده")
+            set_clock(14, 0)
+            await tick(w)
+            self.assertIn("متن سایت: مهلت تمام شده", w.ops[1]["message"])
+            self.assertEqual((run()["status"], db.sales(aid, date)[date]["ناهار"]["status"]), ("unknown", "listed"))
+
+            # Eaten: left alone, and not asked again (even after a restart).
+            set_clock(13, 45)
+            reset(eaten=True)
+            await tick(worker())
+            self.assertEqual((run()["status"], run()["note"], fake_site.SALES), ("skipped", "خورده شده", []))
+            w = worker()
+            await tick(w)
+            self.assertEqual(w.op_list, {})
+
+            # Taken out by the user: not put back, and nothing to check.
+            reset()
+            await tick(worker())
+            db.drop_sale(aid, date, "ناهار")
+            w = worker()
+            await tick(w)
+            set_clock(14, 0)
+            await tick(w)
+            self.assertEqual((run()["status"], w.op_list), ("cancelled", {}))
+
+            # Reservations read too long ago (or never): the sale page is asked.
+            set_clock(13, 45)
+            reset()
+            with db.tx() as conn:
+                conn.execute("DELETE FROM reservations WHERE account_id = ?", (aid,))
+            await tick(worker())
+            self.assertEqual(fake_site.SALES, [(date, "ناهار")])
+
+            # The site can't be read: tried a few times, 5 minutes apart, then given up.
+            # A wrong password stops the checks, so the account isn't locked.
+            w = worker()
+            calls = []
+            w.auto_basket_result = lambda *a: calls.append(a) or True
+            for minute in (0, 1, 6, 12, 18, 24):
+                set_clock(14, minute)
+                if minute == 1:
+                    db.set_login_state(aid, False, "رمز")
+                    await tick(w)
+                    db.set_login_state(aid, True)
+                await tick(w)
+            self.assertEqual((len(calls), run()["status"]), (3, "unknown"))
+        with db.tx() as conn:
+            conn.execute("DELETE FROM accounts WHERE id = ?", (aid,))
+
     async def test_auto_reserve_opens_hidden_meal_tabs(self):
         # Only the lunch tab is open on the real page; dinner sits in a hidden tab.
         fake_site.MENU["1405/08/09"] = {"ناهار": {"foods": ["قیمه"], "reserved": "قیمه"}, "شام": {"foods": ["ماکارونی", "کتلت"]}}
@@ -785,6 +947,7 @@ class UnitTest(unittest.TestCase):
         self.assertEqual(auto_basket_meals(at(14, 0)), [])
         self.assertEqual(sorted(auto_basket_meals(at(19, 45))), sorted(["شام", "صبحانه"]))
         self.assertEqual(auto_basket_meals(at(20, 0)), [])
+        self.assertEqual((auto_basket_meals(at(13, 29), 30), auto_basket_meals(at(13, 30), 30)), ([], ["ناهار"]))
 
         config.SECRET_KEY = "test-secret"
         db.init()
@@ -797,12 +960,40 @@ class UnitTest(unittest.TestCase):
         with db.tx() as c:
             acc = c.execute("SELECT id, auto_basket FROM accounts WHERE user_id = 1").fetchone()
         self.assertEqual(acc["auto_basket"], 0)  # off by default
-        self.assertEqual(web.save_auto_basket(req, account_id=acc["id"], auto_basket="1").status_code, 303)
+        self.assertEqual(web.save_auto_basket(req, account_id=acc["id"], auto_basket="1", lead="").status_code, 303)
         with db.tx() as c:
             self.assertEqual(c.execute("SELECT auto_basket FROM accounts WHERE id = ?", (acc["id"],)).fetchone()[0], 1)
-        web.save_auto_basket(req, account_id=acc["id"], auto_basket="")
+        def saved():
+            with db.tx() as c:
+                return tuple(c.execute("SELECT auto_basket, auto_basket_lead FROM accounts WHERE id = ?", (acc["id"],)).fetchone())
+
+        self.assertEqual(saved(), (1, 20))
+        res = web.save_auto_basket(req, account_id=acc["id"], auto_basket="1", lead="۳۰")
+        self.assertEqual(saved(), (1, 30))
+        self.assertTrue(res.headers["location"].endswith("#reserves"))
+        for bad in ("5", "500", "abc", "-30"):
+            web.save_auto_basket(req, account_id=acc["id"], auto_basket="1", lead=bad)
+            self.assertEqual(saved(), (1, 30))
+        web.save_auto_basket(req, account_id=acc["id"], auto_basket="", lead="30")
+        self.assertEqual(saved(), (0, 30))
+
+        # The card lists the runs with their times; the table shows a meal nobody bought.
+        today = jalali.today_str()
+        end = at(14, 0).timestamp()
+        db.save_auto_run(acc["id"], today, "ناهار", "listed", end, listed_at=end - 1800)
+        db.finish_auto_run(acc["id"], today, "ناهار", "unsold")
+        db.save_auto_run(acc["id"], today, "شام", "skipped", end, "خورده شده")
+        db.save_sale(acc["id"], today, "ناهار", "unsold", "قیمه")
         with db.tx() as c:
-            self.assertEqual(c.execute("SELECT auto_basket FROM accounts WHERE id = ?", (acc["id"],)).fetchone()[0], 0)
+            c.execute("UPDATE accounts SET reservations_at = 1 WHERE id = ?", (acc["id"],))
+        page = asyncio.run(web.dashboard(Request({
+            "type": "http", "method": "GET", "path": "/", "query_string": b"", "headers": [],
+            "session": {"uid": 1}, "scheme": "http", "server": ("test", 80), "root_path": ""})))
+        body = page.body.decode()
+        self.assertIn("ساعت 13:30 در سبد گذاشته شد (30 دقیقه قبل از پایان)", body)
+        self.assertIn("در سبد گذاشته نشد: خورده شده", body)
+        self.assertIn('class="res-cell unsold"', body)
+        self.assertIn('value="30" inputmode="numeric"', body)
 
     def test_admin_settings_change_limits_live(self):
         from starlette.requests import Request

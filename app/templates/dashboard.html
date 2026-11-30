@@ -163,6 +163,7 @@
                         data-confirm="این وعده از سبد برداشته شود؟ رزروش سر جایش می‌ماند.">{{ icon('x') }} حذف از سبد</button>
               </div>
             </div>
+            {% elif sale and sale.status == 'unsold' %}<div class="res unsold">{{ icon('x') }} تا پایان مهلت فروخته نشد: {{ sale.food or got }}</div>
             {% elif got and basket_bought.get(day, {}).get(meal) %}<div class="res yes">{{ icon('basket') }} از سبد خریدی: {{ got }}</div>
             {% elif got %}<div class="res yes">{{ icon('check') }} رزرو داری: {{ got }}<small>با رزرو، از سبد نمی‌شود خرید</small></div>
             <label class="sell-pick"><input type="checkbox" name="sells" value="{{ meal }}"><span>این وعده را به سبد بفروش</span></label>
@@ -264,12 +265,12 @@
         {% set sale = sales.get(d.date, {}).get(m) %}
         {% set foods = day_menu.get(m, []) %}
         {% set from_basket = basket_bought.get(d.date, {}).get(m) %}
-        {% set state = 'listed' if sale and sale.status == 'listed' else 'sold' if sale and sale.status == 'sold' else 'reserved' if got else 'free' if foods else 'none' %}
+        {% set state = 'listed' if sale and sale.status == 'listed' else 'sold' if sale and sale.status == 'sold' else 'unsold' if sale and sale.status == 'unsold' else 'reserved' if got else 'free' if foods else 'none' %}
         {% set locked = d.locked or m in locks.get(d.date, []) %}
-        {% set title = {'listed': 'داخل سبد، در انتظار فروش: ' ~ ((sale.food if sale else '') or got or ''), 'sold': 'فروخته شد: ' ~ (sale.food if sale else ''), 'reserved': ('از سبد: ' if from_basket else 'رزرو: ') ~ (got or ''), 'free': 'رزرو نشده', 'none': 'غذا ندارد'}[state] %}
-        {% set inner %}{% if state == 'listed' %}{{ icon('basket') }}<span>در سبد</span>{% elif state == 'sold' %}{{ icon('check') }}<span>فروخته شد</span>{% elif state == 'reserved' %}{{ icon('basket' if from_basket else 'check') }}<span>{{ got.split(',')[0] }}</span>{% elif state == 'free' %}<span class="res-add">{{ icon('plus') }}</span>{% else %}·{% endif %}{% endset %}
-        {% set cls = {'listed': 'basket', 'sold': 'sold', 'reserved': 'yes', 'free': '', 'none': 'none'}[state] %}
-        {% if d.is_past or state in ('none', 'sold') %}
+        {% set title = {'listed': 'داخل سبد، در انتظار فروش: ' ~ ((sale.food if sale else '') or got or ''), 'sold': 'فروخته شد: ' ~ (sale.food if sale else ''), 'unsold': 'تا پایان مهلت فروخته نشد: ' ~ ((sale.food if sale else '') or got or ''), 'reserved': ('از سبد: ' if from_basket else 'رزرو: ') ~ (got or ''), 'free': 'رزرو نشده', 'none': 'غذا ندارد'}[state] %}
+        {% set inner %}{% if state == 'listed' %}{{ icon('basket') }}<span>در سبد</span>{% elif state == 'sold' %}{{ icon('check') }}<span>فروخته شد</span>{% elif state == 'unsold' %}{{ icon('x') }}<span>فروش نرفت</span>{% elif state == 'reserved' %}{{ icon('basket' if from_basket else 'check') }}<span>{{ got.split(',')[0] }}</span>{% elif state == 'free' %}<span class="res-add">{{ icon('plus') }}</span>{% else %}·{% endif %}{% endset %}
+        {% set cls = {'listed': 'basket', 'sold': 'sold', 'unsold': 'unsold', 'reserved': 'yes', 'free': '', 'none': 'none'}[state] %}
+        {% if d.is_past or state in ('none', 'sold', 'unsold') %}
         <span class="res-cell {{ cls }}" role="cell" title="{{ title }}">{{ inner }}</span>
         {% else %}
         <button type="button" class="res-cell {{ cls }}{% if locked %} locked{% endif %}" role="cell" title="{{ title }}" data-cell
@@ -284,7 +285,7 @@
   </div>
   {% endfor %}
   <p class="hint">روی هر خانه بزن تا غذایش را عوض کنی، رزرو یا لغو کنی، یا آن را در سبد بگذاری / از سبد بخری. وعده‌های امروز و {{ lock_days }} روز بعد ({{ icon('alert') }}) قفل‌اند: فقط سبد. تغییرها با هم ثبت می‌شوند.</p>
-  <p class="hint"><span class="res-key yes">{{ icon('check') }}</span> رزرو شده · <span class="res-key">{{ icon('plus') }}</span> رزرو نشده · <span class="res-key none">·</span> غذا ندارد · <span class="res-key basket">{{ icon('basket') }}</span> داخل سبد، در انتظار فروش</p>
+  <p class="hint"><span class="res-key yes">{{ icon('check') }}</span> رزرو شده · <span class="res-key">{{ icon('plus') }}</span> رزرو نشده · <span class="res-key none">·</span> غذا ندارد · <span class="res-key basket">{{ icon('basket') }}</span> داخل سبد، در انتظار فروش · <span class="res-key unsold">{{ icon('x') }}</span> فروش نرفت</p>
   </div>
 
   {# Changes picked in the table wait here (and in sessionStorage) until sent together. #}
@@ -342,14 +343,41 @@
 
   <div class="card stack" id="auto-basket">
     <div class="card-title">{{ icon('bolt') }}<h2>گذاشتن سبد خودکار</h2></div>
-    <p class="muted small">۲۰ دقیقه قبل از تمام شدن توزیع هر وعده (ناهار ساعت ۱۴، شام و صبحانه ساعت ۲۰)، اگر غذای رزروشدهٔ امروز هنوز خورده نشده باشد، ربات آن را در سبد غذایی میگذارد تا فروخته شود.</p>
+    <p class="muted small">قبل از پایان توزیع هر وعده ({% for m, end in MEAL_ENDS.items() %}{{ m }} {{ end }}{% if not loop.last %}، {% endif %}{% endfor %})، اگر غذای رزروشدهٔ امروز خورده نشده باشد، ربات آن را در سبد غذایی می‌گذارد. سر ساعت پایان هم یک بار نتیجه را بررسی و ثبت می‌کند.</p>
     <form method="post" action="/account/auto-basket" class="stack">
       <input type="hidden" name="account_id" value="{{ active_account.id }}">
       <label class="switch">
         <input type="checkbox" name="auto_basket" value="1" {% if active_account.auto_basket %}checked{% endif %} data-autosubmit>
         <span class="switch-ui"></span><span>گذاشتن سبد خودکار</span>
       </label>
+      <div class="lead-row">
+        <label class="field">چند دقیقه قبل از پایان ({{ LEAD_RANGE[0] }} تا {{ LEAD_RANGE[1] }})
+          <input name="lead" type="number" min="{{ LEAD_RANGE[0] }}" max="{{ LEAD_RANGE[1] }}" step="1" required
+                 value="{{ active_account.auto_basket_lead }}" inputmode="numeric" dir="ltr">
+        </label>
+        <button class="btn ghost">ذخیره</button>
+      </div>
     </form>
+    <div data-live="auto-runs">
+      {% if auto_runs %}
+      <ul class="auto-runs">
+        {% for r in auto_runs %}
+        <li class="{{ r.status }}">
+          <b>{{ r.meal }} · {{ jalali.format_jalali_short(r.date) }}</b>
+          <span>
+            {%- if r.status == 'skipped' %}در سبد گذاشته نشد{% if r.note %}: {{ r.note }}{% endif %}
+            {%- else %}
+            {%- if r.listed_at %}ساعت {{ r.listed_at|hm }} در سبد گذاشته شد ({{ ((r.ends_at - r.listed_at) / 60)|round|int }} دقیقه قبل از پایان){% else %}از قبل در سبد بود{% endif %} ·
+            {% if r.status == 'listed' %}نتیجه ساعت {{ r.ends_at|hm }} بررسی می‌شود
+            {%- else %}{{ {'sold': 'فروخته شد', 'unsold': 'فروخته نشد', 'cancelled': 'از سبد برداشته شد', 'unknown': 'نتیجه معلوم نشد'}[r.status] }}
+            {%- if r.status == 'unknown' and r.note %}: {{ r.note }}{% endif %} (بررسی {{ r.checked_at|hm }}){% endif %}
+            {%- endif %}
+          </span>
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </div>
   </div>
 
   <div class="card stack" id="priorities">

@@ -268,11 +268,14 @@ async def basket_sale(request: Request):
     elif f.get("ctl00$cphMain$btnFoodReload"):
         if info.get("reserved") and not info.get("locked"):
             listed = info.get("listed")
-            button = ('<input type="submit" name="ctl00$cphMain$btnCancel" id="cphMain_btnCancel" value="حذف از سبد غذا">' if listed else
+            status = "خورده شده" if info.get("eaten") else \
+                "این غذا در سبد غذایی برای فروش قرار دارد" if listed else "این غذا رزرو شده است"
+            status = info.get("sale_status", status)  # tests: other words of the site
+            button = "" if info.get("eaten") or info.get("ended") else ('<input type="submit" name="ctl00$cphMain$btnCancel" id="cphMain_btnCancel" value="حذف از سبد غذا">' if listed else
                       '<input type="submit" name="ctl00$cphMain$btnAccept" id="cphMain_btnAccept" value="فروش به سبد غذا" '
                       'onclick="return confirm(&quot;آیا مطمئن هستید؟&quot;);">')
             result = f"""<fieldset id="cphMain_fldsetResult">
-              <label id="cphMain_lblStatus">{'این غذا در سبد غذایی برای فروش قرار دارد' if listed else 'این غذا رزرو شده است'}</label>
+              <label id="cphMain_lblStatus">{status}</label>
               <label id="cphMain_lblFood">{info['reserved']}</label>
               <label id="cphMain_lblBasketSalePrice">250,000 ریال</label>
               {button}</fieldset>"""

@@ -111,6 +111,11 @@ def format_ts(timestamp: float) -> str:
     return f"{d} {MONTHS[m - 1]}{year} {t:%H:%M:%S}"
 
 
+def format_hm(timestamp: float) -> str:
+    """Unix time -> e.g. '13:30' (Iran time)."""
+    return f"{dt.datetime.fromtimestamp(timestamp, IRAN_TZ):%H:%M}"
+
+
 def format_jalali_full(date_str: str) -> str:
     """e.g. '1405/08/02' -> 'شنبه ۲ آبان ۱۴۰۵'"""
     norm_d = normalize_date(date_str)

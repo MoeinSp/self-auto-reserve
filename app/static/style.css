@@ -699,3 +699,17 @@ dialog.sheet::backdrop { background: rgba(0, 0, 0, .45); }
 .sheet-actions .btn[hidden] { display: none; }
 .op.queued { border-style: dashed; }
 .op.queued .op-icon .i { color: var(--muted); }
+
+/* Automatic basket: lead time, recent runs, and meals nobody bought */
+.lead-row { display: flex; align-items: flex-end; gap: 8px; }
+.lead-row .field { flex: 1; min-width: 0; }
+.auto-runs { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; font-size: 13px; }
+.auto-runs li { display: grid; gap: 2px; padding: 8px 12px; border-radius: 10px; background: var(--surface-2); border-inline-start: 3px solid var(--line-strong); }
+.auto-runs li.listed { border-inline-start-color: var(--warn); }
+.auto-runs li.sold { border-inline-start-color: var(--ok); }
+.auto-runs li.unsold { border-inline-start-color: var(--err); }
+.res.unsold { color: var(--err); font-weight: 600; display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+.res.unsold .i { width: 16px; height: 16px; flex: none; }
+.res-cell.unsold { background: var(--err-soft); color: var(--err); font-weight: 600; }
+.res-cell.unsold .i { width: 14px; height: 14px; flex: none; }
+.res-key.unsold { background: var(--err-soft); color: var(--err); }

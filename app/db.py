@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     auto_reserve_meals TEXT NOT NULL DEFAULT 'ناهار,شام',
     last_auto_reserve TEXT NOT NULL DEFAULT '',
     auto_basket INTEGER NOT NULL DEFAULT 0,
+    auto_basket_lead INTEGER NOT NULL DEFAULT 20,
     created_at REAL NOT NULL DEFAULT 0,
     UNIQUE (user_id, site_username)
 );
@@ -94,10 +95,26 @@ CREATE TABLE IF NOT EXISTS basket_sales (
     meal TEXT NOT NULL,
     food TEXT NOT NULL DEFAULT '',
     price TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL,          -- listed (waiting in the basket) | sold
+    status TEXT NOT NULL,          -- listed (waiting in the basket) | sold | unsold (serving ended)
     site_status TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL,
     checked_at REAL NOT NULL,
+    PRIMARY KEY (account_id, date, meal)
+);
+-- «گذاشتن سبد خودکار»: one row per meal it handled, so a restart neither repeats a meal
+-- nor forgets to look at the result when serving ends.
+CREATE TABLE IF NOT EXISTS auto_basket_runs (
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    date TEXT NOT NULL,
+    meal TEXT NOT NULL,
+    -- skipped (eaten / no reservation) | listed (result not checked yet) |
+    -- sold | unsold | cancelled (taken out by the user) | unknown
+    status TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    ends_at REAL NOT NULL,                -- when serving ends
+    listed_at REAL NOT NULL DEFAULT 0,    -- when it was put in the basket
+    checked_at REAL NOT NULL DEFAULT 0,   -- when the result was read
+    tries INTEGER NOT NULL DEFAULT 0,     -- result checks started
     PRIMARY KEY (account_id, date, meal)
 );
 -- Meals the bot bought from the food basket. The reservation page doesn't show them
@@ -172,8 +189,10 @@ MIGRATIONS = [
     ("accounts", "milk_pref", "TEXT NOT NULL DEFAULT ''"),  # breakfast: '' | plain | flavored
     # Meals of that day the site no longer lets the account change (JSON list).
     ("reservations", "locked", "TEXT NOT NULL DEFAULT '[]'"),
-    # «گذاشتن سبد خودکار»: put an uneaten reserved meal in the basket 20 min before serving ends.
+    # «گذاشتن سبد خودکار»: put an uneaten reserved meal in the basket this many minutes
+    # before serving ends.
     ("accounts", "auto_basket", "INTEGER NOT NULL DEFAULT 0"),
+    ("accounts", "auto_basket_lead", "INTEGER NOT NULL DEFAULT 20"),
 ]
 
 # An earlier version created user "admin" with this password, published in the
@@ -473,3 +492,50 @@ def basket_buys(account_id: int, from_date: str) -> dict[str, dict[str, str]]:
     for r in rows:
         out.setdefault(r["date"], {})[r["meal"]] = r["food"]
     return out
+
+
+def reservation_read_at(account_id: int, date: str) -> float:
+    """When the reservations of `date` were last read from the site (0 = never)."""
+    with tx() as c:
+        row = c.execute(
+            "SELECT fetched_at FROM reservations WHERE account_id = ? AND date = ?", (account_id, date)
+        ).fetchone()
+    return row["fetched_at"] if row else 0
+
+
+def save_auto_run(account_id: int, date: str, meal: str, status: str, ends_at: float,
+                  note: str = "", listed_at: float = 0) -> None:
+    with tx() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO auto_basket_runs (account_id, date, meal, status, note, ends_at, listed_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (account_id, date, meal, status, note, ends_at, listed_at),
+        )
+
+
+def finish_auto_run(account_id: int, date: str, meal: str, status: str, note: str = "") -> None:
+    """Store the result seen when serving ended."""
+    with tx() as c:
+        c.execute(
+            "UPDATE auto_basket_runs SET status = ?, note = ?, checked_at = ? "
+            "WHERE account_id = ? AND date = ? AND meal = ?",
+            (status, note, time.time(), account_id, date, meal),
+        )
+
+
+def count_auto_check(account_id: int, date: str, meal: str) -> None:
+    with tx() as c:
+        c.execute(
+            "UPDATE auto_basket_runs SET tries = tries + 1 WHERE account_id = ? AND date = ? AND meal = ?",
+            (account_id, date, meal),
+        )
+
+
+def auto_runs(account_id: int, limit: int = 6) -> list[dict]:
+    """The account's latest automatic basket runs, newest first."""
+    with tx() as c:
+        rows = c.execute(
+            "SELECT * FROM auto_basket_runs WHERE account_id = ? ORDER BY date DESC, ends_at DESC, meal LIMIT ?",
+            (account_id, limit),
+        ).fetchall()
+    return [dict(r) for r in rows]

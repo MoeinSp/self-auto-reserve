@@ -62,6 +62,11 @@ SALE_SEL = {
     "cancel": "#cphMain_btnCancel, [id$='btnCancel']",  # «حذف از سبد غذا», shown while waiting in the basket
 }
 SALE_MEALS = {"صبحانه": "1", "ناهار": "2", "شام": "3"}
+# Texts of the sale page. A missing button alone proves nothing (the buttons may also go
+# away when serving ends), so a meal only counts as gone when the site says so.
+SALE_LISTED_HINT = "برای فروش قرار دارد"
+SALE_GONE_HINTS = ("رزرو ندارید", "رزروی یافت نشد", "فروخته شده است")
+EATEN_HINT = "خورده شده"
 PAGE_LABELS = {RESERVATION_PATH: "رزرو هفتگی", SALE_PATH: "فروش به سبد", config.BASKET_PATH: "سبد غذایی",
                "Reservation/ForgotReceipt.aspx": "فیش فراموشی", "ePay/ePay_Payment.aspx": "پرداخت"}
 WEEK_GRIDS = {"صبحانه": "Breakfast", "ناهار": "Lunch", "شام": "Dinner"}
@@ -612,19 +617,26 @@ class CullinanClient:
 
     async def _load_sale(self, page: Page, date: str, meal: str) -> dict:
         """Show the weekly reservation of `date` / `meal` on the sale page and read its state:
-        "reserved" (can be put in the basket), "listed" (waiting in the basket for a buyer)
-        or "gone" (no reservation any more: sold, or never reserved)."""
+        "reserved" (can be put in the basket), "listed" (waiting in the basket for a buyer),
+        "gone" (the site says there is no reservation: sold, or never reserved) or "closed"
+        (anything else, e.g. eaten or past its time; see "status" for the site's words)."""
         await page.locator(SALE_SEL["date"]).first.evaluate("(el, v) => { el.value = v; }", date)
         await page.select_option(SALE_SEL["type"], "0")  # رزرو هفتگی
         await page.select_option(SALE_SEL["meal"], SALE_MEALS[meal])
         self.step(f"بارگذاری {meal} {date}…")
         await self.throttle.wait(step=True)
         await self._postback(page, page.locator(SALE_SEL["load"]).first.click)
-        state = ("reserved" if await self._visible(page, SALE_SEL["sell"])
-                 else "listed" if await self._visible(page, SALE_SEL["cancel"]) else "gone")
         status = norm(await self._text(page, SALE_SEL["status"]))
         if not status:
             status = norm(" ".join(self.dialogs[-1:]) + " " + await self._text(page, SEL["page_message"]))
+        if EATEN_HINT in status:
+            state = "closed"
+        elif await self._visible(page, SALE_SEL["sell"]):
+            state = "reserved"
+        elif await self._visible(page, SALE_SEL["cancel"]) or SALE_LISTED_HINT in status:
+            state = "listed"
+        else:
+            state = "gone" if any(h in status for h in SALE_GONE_HINTS) else "closed"
         return {"state": state, "status": status, "food": norm(await self._text(page, SALE_SEL["food"])),
                 "price": norm(await self._text(page, SALE_SEL["price"]))}
 
@@ -641,23 +653,28 @@ class CullinanClient:
         """Where the reservation of `date` / `meal` stands on the sale page (one load, read-only)."""
         return await self._load_sale(await self._sale_page(meal), date, meal)
 
-    async def sell_to_basket(self, date: str, meal: str) -> dict:
+    async def sell_to_basket(self, date: str, meal: str, skip_unsellable: bool = False) -> dict:
         """Put the weekly reservation of `date` / `meal` in the food basket for sale.
-        It is sold only when someone buys it; until then the state is "listed"."""
+        It is sold only when someone buys it; until then the state is "listed". "placed" is
+        set if this call put it there. A meal that can't be sold (eaten, no reservation)
+        raises SiteError, or with `skip_unsellable` is returned as it is."""
         page = await self._sale_page(meal)
         info = await self._load_sale(page, date, meal)
         if info["state"] == "listed":
             return info  # already waiting in the basket
         if info["state"] != "reserved":
+            if skip_unsellable and (info["state"] == "gone" or info["status"]):
+                return info
             raise SiteError(f"{meal} {date} قابل فروش نیست{': ' + info['status'] if info['status'] else ''}")
         self.step(f"گذاشتن «{info['food'] or meal}» در سبد…")
         await self.throttle.wait(step=True)
         await self._postback(page, page.locator(SALE_SEL["sell"]).first.click)
         message = norm(" ".join(self.dialogs[-1:]) + " " + await self._text(page, SEL["page_message"]))
         after = await self._load_sale(page, date, meal)  # check on the page itself
-        if after["state"] == "reserved":
+        if after["state"] in ("reserved", "closed"):
+            message = message or after["status"]
             raise SiteError(f"گذاشتن «{info['food'] or meal}» در سبد ثبت نشد{': ' + message if message else ''}")
-        return {**info, **{k: v for k, v in after.items() if v}, "message": message}
+        return {**info, **{k: v for k, v in after.items() if v}, "message": message, "placed": True}
 
     async def cancel_sale(self, date: str, meal: str) -> dict:
         """Take a meal waiting in the basket back out («حذف از سبد غذا»); it stays reserved."""
@@ -665,6 +682,8 @@ class CullinanClient:
         info = await self._load_sale(page, date, meal)
         if info["state"] != "listed":
             return info
+        if not await self._visible(page, SALE_SEL["cancel"]):
+            raise SiteError(f"سایت دیگر اجازهٔ برداشتن «{info['food'] or meal}» از سبد را نمی‌دهد")
         await self.throttle.wait(step=True)
         await self._postback(page, page.locator(SALE_SEL["cancel"]).first.click)
         after = await self._load_sale(page, date, meal)
