@@ -236,6 +236,13 @@ class CullinanClient:
         # close() then leaves it open, and the next run skips the login while it's valid.
         self.keep_context = False
         self.step: Callable[[str], None] = lambda text: None  # live progress for the panel
+        self.site_id = 0  # the site account its login belongs to (see Worker._lend_session)
+        self.session_key = 0
+        # Called once these credentials have really signed in: the login form was accepted and
+        # the site shows its signed-in profile (an error page has no login form either).
+        self.on_login: Callable[[], None] = lambda: None
+        self.login_proven = False
+        self._login_sent = False
         # Called with (title, text, date) of each forced message the bot opened, so it isn't missed.
         self.on_message: Callable[[str, str, str], None] = lambda title, text, date: None
 
@@ -481,12 +488,22 @@ class CullinanClient:
                 log.info("logged in as %s in %.1fs (captcha attempt %d)", self.username, time.monotonic() - started, attempt)
                 self.step(f"وارد سلف شدی ✓ ({time.monotonic() - started:.0f} ثانیه)")
                 await self.read_profile()
+                self._login_sent = True
+                await self._prove_login(page)
                 return
             error = norm(await self._text(page, SEL["login_error"]) + " " + " ".join(self.dialogs[-1:]))
             if any(h in error for h in WRONG_PASSWORD_HINTS) and "امنیتی" not in error and "تصویر" not in error:
                 raise LoginFailed(error or "نام کاربری یا رمز اشتباه است")
             log.info("login attempt %d failed (%s), retrying", attempt, error or "captcha?")
         raise SiteError("ورود ناموفق بود (کپچا حل نشد)")
+
+    async def _prove_login(self, page: Page) -> None:
+        if not self._login_sent:
+            return
+        name = page.locator("#divUsername, [id$='divUsername']").first
+        if await name.count() and norm(await name.text_content() or "").strip():
+            self._login_sent, self.login_proven = False, True
+            self.on_login()
 
     async def _text(self, page: Page, selector: str) -> str:
         loc = page.locator(selector)
@@ -510,6 +527,7 @@ class CullinanClient:
                 raise SiteError("بعد از ورود هم صفحه باز نشد")
         for _ in range(DETOUR_RETRIES):
             if self._at(page, path):
+                await self._prove_login(page)
                 return page
             # e.g. the messages page after signing in: ask for the wanted page again.
             log.info("asked for %s, the site showed %s; asking again", path, page.url.split("?")[0])

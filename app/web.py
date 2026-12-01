@@ -133,8 +133,10 @@ async def login_with_site(
                 "INSERT INTO users (username, password_hash, is_admin, created_at) VALUES (?, ?, ?, ?)",
                 (panel_name, SITE_ONLY, 1 if first_user else 0, now),
             ).lastrowid
-        acc = c.execute("SELECT id FROM accounts WHERE user_id = ? AND site_username = ?", (uid, student)).fetchone()
-        enc = security.encrypt(site_password)
+        acc = c.execute(
+            "SELECT id, site_password_enc FROM accounts WHERE user_id = ? AND site_username = ?", (uid, student)
+        ).fetchone()
+        enc = _password_enc(acc["site_password_enc"] if acc else "", site_password)
         if acc:
             account_id = acc["id"]
             c.execute("UPDATE accounts SET site_password_enc = ? WHERE id = ?", (enc, account_id))
@@ -149,6 +151,7 @@ async def login_with_site(
                 (profile.get("name") or "", profile.get("credit", ""), now, account_id),
             )
     db.set_login_state(account_id, True)
+    db.verify_account(account_id, student, enc)
     request.session.clear()
     request.session["uid"] = uid
     request.session["active_account_id"] = account_id
@@ -184,6 +187,17 @@ def login_as_guest(request: Request, invite: str = Form("")):
     request.session.clear()
     request.session["uid"] = uid
     return _back("/#account", "خوش آمدی! شماره دانشجویی و رمز سامانهٔ سلف را وارد کن.", request)
+
+
+def _password_enc(saved: str, password: str) -> str:
+    """`password` encrypted for saving. The same one again keeps the saved value, so the
+    account stays shared with its other copies (a changed value has to sign in first)."""
+    try:
+        if saved and security.decrypt(saved) == password:
+            return saved
+    except Exception:
+        pass
+    return security.encrypt(password)
 
 
 def _claim_guest(c, uid: int, student: str) -> None:
@@ -248,8 +262,9 @@ def _get_active_account(request: Request, accounts: list):
 
 def account_status(acc) -> dict:
     """Connection state of one site account, for the panel."""
-    op = next((o for o in worker.user_ops(acc["user_id"]) if o["state"] == "running" and o["account_id"] == acc["id"]), None)
-    task = worker.tasks.get(acc["id"])
+    copies = db.copies_of(acc["id"])
+    op = next((o for o in worker.user_ops(acc["user_id"]) if o["state"] == "running" and o["account_id"] in copies), None)
+    task = worker.tasks.get(acc["site_id"])
     if op:
         status, text = "checking", f"در حال انجام: {op.get('title', 'عملیات')}"
     elif acc["login_state"] == "error":
@@ -282,9 +297,11 @@ async def dashboard(request: Request):  # async: it may start a background op
         jobs = c.execute(
             "SELECT j.*, a.display_name AS account_name, a.site_username "
             "FROM jobs j LEFT JOIN accounts a ON a.id = j.account_id "
-            "WHERE j.user_id = ? ORDER BY j.id DESC LIMIT 50", (uid,)
+            f"WHERE j.user_id = ? OR j.account_id IN {db.SHARED_ACCOUNTS} ORDER BY j.id DESC LIMIT 50", (uid, uid)
         ).fetchall()
-        logs = c.execute("SELECT * FROM logs WHERE user_id = ? ORDER BY id DESC LIMIT 40", (uid,)).fetchall()
+        logs = c.execute(  # own reports, and those of other users about the same site accounts
+            "SELECT * FROM logs WHERE user_id = ? OR site_id IN (SELECT site_id FROM accounts WHERE user_id = ?) "
+            "ORDER BY id DESC LIMIT 40", (uid, uid)).fetchall()
         menu_at = c.execute("SELECT MAX(fetched_at) FROM week_menu").fetchone()[0]
     statuses = {acc["id"]: account_status(acc) for acc in accounts}
     has_acc = bool(active_account) and active_id != "new"
@@ -310,6 +327,7 @@ async def dashboard(request: Request):  # async: it may start a background op
         auto_runs=db.auto_runs(active_account["id"]) if has_acc else [], basket_bought=basket_bought, NO_RESERVE=NO_RESERVE,
         reserved={d: m for d, m in reserved_all.items() if d >= jalali.today_str()},
         known_foods=_known_foods(all_menu),
+        shared_with=len(db.copies_of(active_account["id"])) - 1 if has_acc else 0,
         menu_refreshing=worker.menu_refreshing,
         upcoming_days=jalali.get_upcoming_days(14),
         next_week_days=jalali.get_next_week_days(),
@@ -354,7 +372,7 @@ def save_account(
             if site_password.strip():
                 c.execute(
                     "UPDATE accounts SET site_username = ?, site_password_enc = ?, display_name = ? WHERE id = ?",
-                    (username, security.encrypt(site_password.strip()), new_name, account_id)
+                    (username, _password_enc(acc["site_password_enc"], site_password.strip()), new_name, account_id)
                 )
                 flash = "اطلاعات حساب و رمز جدید ذخیره شد."
             else:
@@ -368,13 +386,14 @@ def save_account(
             if not site_password.strip():
                 return _back("/?account=new", "برای حساب جدید، رمز سامانهٔ سلف الزامی است.", request)
             existing = c.execute(
-                "SELECT id, display_name FROM accounts WHERE user_id = ? AND site_username = ?",
+                "SELECT id, display_name, site_password_enc FROM accounts WHERE user_id = ? AND site_username = ?",
                 (uid, username)
             ).fetchone()
             if existing:
                 c.execute(
                     "UPDATE accounts SET site_password_enc = ?, display_name = ? WHERE id = ?",
-                    (security.encrypt(site_password.strip()), display_name.strip() or existing["display_name"], existing["id"])
+                    (_password_enc(existing["site_password_enc"], site_password.strip()),
+                     display_name.strip() or existing["display_name"], existing["id"])
                 )
                 saved_id = existing["id"]
                 flash = "رمز این حساب بروزرسانی شد."
@@ -389,9 +408,7 @@ def save_account(
             _claim_guest(c, uid, username)
 
     request.session["active_account_id"] = saved_id
-    task = worker.tasks.pop(saved_id, None)
-    if task:
-        task.cancel()
+    worker.cancel_task(saved_id)
     return _back(f"/?account={saved_id}#account", flash, request)
 
 
@@ -422,7 +439,7 @@ async def test_account(
             if site_password.strip():
                 c.execute(
                     "UPDATE accounts SET site_username = ?, site_password_enc = ? WHERE id = ?",
-                    (new_u, security.encrypt(site_password.strip()), account_id)
+                    (new_u, _password_enc(acc["site_password_enc"], site_password.strip()), account_id)
                 )
             else:
                 c.execute("UPDATE accounts SET site_username = ? WHERE id = ?", (new_u, account_id))
@@ -500,9 +517,7 @@ def delete_account(request: Request, account_id: int = Form(...)):
             (account_id,)
         )
         c.execute("DELETE FROM accounts WHERE id = ? AND user_id = ?", (account_id, uid))
-    task = worker.tasks.pop(account_id, None)
-    if task:
-        task.cancel()
+    worker.cancel_task(account_id)
     request.session.pop("active_account_id", None)
     return _back("/", f"حساب «{name}» حذف شد.", request)
 
@@ -1020,19 +1035,20 @@ def job_action(request: Request, job_id: int, action: str, poll_seconds: float =
     uid = _uid(request)
     if not uid:
         return _back("/login")
+    mine = f"(user_id = ? OR account_id IN {db.SHARED_ACCOUNTS})"  # jobs are shared like the account
     with db.tx() as c:
         if action == "speed":
             c.execute(
-                "UPDATE jobs SET poll_seconds = ?, updated_at = ? WHERE id = ? AND user_id = ?",
-                (_poll_seconds(poll_seconds), time.time(), job_id, uid),
+                f"UPDATE jobs SET poll_seconds = ?, updated_at = ? WHERE id = ? AND {mine}",
+                (_poll_seconds(poll_seconds), time.time(), job_id, uid, uid),
             )
         elif action == "delete":
-            c.execute("DELETE FROM jobs WHERE id = ? AND user_id = ? AND status != 'active'", (job_id, uid))
+            c.execute(f"DELETE FROM jobs WHERE id = ? AND {mine} AND status != 'active'", (job_id, uid, uid))
         elif action in ("stop", "resume"):
             status = "stopped" if action == "stop" else "active"
             c.execute(
-                "UPDATE jobs SET status = ?, message = '', updated_at = ? WHERE id = ? AND user_id = ?",
-                (status, time.time(), job_id, uid),
+                f"UPDATE jobs SET status = ?, message = '', updated_at = ? WHERE id = ? AND {mine}",
+                (status, time.time(), job_id, uid, uid),
             )
     return _back("/#jobs")
 
@@ -1226,9 +1242,7 @@ def admin_delete_user(request: Request, target_uid: int):
             return _back("/admin", "کاربر پیدا نشد.", request)
         accs = c.execute("SELECT id FROM accounts WHERE user_id = ?", (target_uid,)).fetchall()
         for a in accs:
-            t = worker.tasks.pop(a["id"], None)
-            if t:
-                t.cancel()
+            worker.cancel_task(a["id"])
         c.execute("DELETE FROM users WHERE id = ?", (target_uid,))
     return _back("/admin#users", f"کاربر «{u['username']}» و تمام اطلاعات مربوطه حذف شدند.", request)
 

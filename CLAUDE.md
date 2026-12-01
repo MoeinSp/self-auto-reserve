@@ -17,6 +17,11 @@ FastAPI, Playwright, SQLite. See README.md (Persian) for architecture.
   live refresh of `[data-live]` regions). Mobile-first; check at 390px width.
 - On-demand site operations are queued (`Worker.start_op`): one at a time per
   account (they share its site session), different accounts in parallel.
+- Copies of one university account saved by several panel users share one
+  `site_accounts` row (data, settings, jobs, reports, queue, session, limits).
+  A copy joins only after its own saved login really worked
+  (`db.verify_account`) with the same number and password; triggers in
+  `app/db.py` take it out when either changes. Never join by student number alone.
 - Meals of today and the next `jalali.LOCK_DAYS` days can't be reserved,
   changed or cancelled; only sold to / bought from the basket.
 - If the site shows another page than the one requested (e.g. the messages

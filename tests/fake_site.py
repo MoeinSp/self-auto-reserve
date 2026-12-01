@@ -119,6 +119,8 @@ async def do_login(request: Request):
     f = await request.form()
     if f.get("c") != CAPTCHA:
         return RedirectResponse("/?error=کد امنیتی اشتباه است", 303)
+    if state.get("login_error_page"):  # no login form, but nobody is signed in either
+        return HTMLResponse("<html><body>Server Error in '/' Application.</body></html>")
     if (f.get("u"), f.get("p")) != (USER, PASSWORD):
         return RedirectResponse("/?error=نام کاربری یا رمز عبور اشتباه است", 303)
     r = RedirectResponse("/", 303)

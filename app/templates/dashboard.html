@@ -488,6 +488,7 @@
     </div>
     <div data-live="acc-status">
       <div class="status-line {{ st.status }}"><span class="dot {{ st.status }}"></span><span>{{ st.text }}</span></div>
+      {% if shared_with %}<p class="muted small">این حساب در {{ shared_with + 1 }} پنل ثبت شده و همه‌چیزش مشترک است: رزروها، سبد، کارها، گزارش‌ها و تنظیمات.</p>{% endif %}
       <div class="stats two">
         <div class="stat">
           <span>اعتبار سلف</span>

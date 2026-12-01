@@ -263,7 +263,7 @@ class FakeSiteTest(unittest.IsolatedAsyncioTestCase):
         await first._open(sale)
         self.assertIn("در حال ورود به سلف…", steps)
         await w._return_session(9, first)
-        self.assertIn(9, w.sessions)
+        self.assertIn(-9, w.sessions)
         logins = len(self.throttle._logins)
 
         second, third = self.client(), self.client()
@@ -281,10 +281,10 @@ class FakeSiteTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("در حال ورود به سلف…", steps)
         # A failed login drops the session, but the tab still using it keeps working until it ends.
         await w._return_session(9, second, keep=False)
-        self.assertNotIn(9, w.sessions)
+        self.assertNotIn(-9, w.sessions)
         self.assertIn(sale, (await third._open(sale)).url)
         await w._return_session(9, third)
-        self.assertNotIn(9, w.sessions)
+        self.assertNotIn(-9, w.sessions)
 
     async def test_week_choices_reserve_change_and_cancel_together(self):
         fake_site.MENU.update({
@@ -367,8 +367,8 @@ class FakeSiteTest(unittest.IsolatedAsyncioTestCase):
 
         def reset(**lunch):
             with db.tx() as conn:
-                conn.execute("DELETE FROM auto_basket_runs WHERE account_id = ?", (aid,))
-                conn.execute("DELETE FROM basket_sales WHERE account_id = ?", (aid,))
+                conn.execute(f"DELETE FROM auto_basket_runs WHERE site_id = {db.SITE}", (aid,))
+                conn.execute(f"DELETE FROM basket_sales WHERE site_id = {db.SITE}", (aid,))
             fake_site.SALES.clear()
             fake_site.MENU[date] = {"ناهار": {"foods": ["قیمه"], "reserved": "قیمه", **lunch}}
             db.save_reservations(aid, {date: {"صبحانه": "", "ناهار": "قیمه", "شام": ""}})
@@ -494,7 +494,7 @@ class FakeSiteTest(unittest.IsolatedAsyncioTestCase):
             set_clock(13, 45)
             reset()
             with db.tx() as conn:
-                conn.execute("DELETE FROM reservations WHERE account_id = ?", (aid,))
+                conn.execute(f"DELETE FROM reservations WHERE site_id = {db.SITE}", (aid,))
             await tick(worker())
             self.assertEqual(fake_site.SALES, [(date, "ناهار")])
 
@@ -651,6 +651,73 @@ class FakeSiteTest(unittest.IsolatedAsyncioTestCase):
             fake_site.OPENED.clear()
             await c.close()
 
+    async def test_only_a_real_login_shares_an_account(self):
+        from unittest import mock
+
+        from app import captcha, security
+        from app.worker import Worker
+
+        config.SECRET_KEY = config.SECRET_KEY or "test-secret"
+        ids = {}
+        with db.tx() as conn:
+            conn.execute("DELETE FROM accounts")
+            for uid, (name, password) in enumerate(
+                    [("owner", fake_site.PASSWORD), ("copy", fake_site.PASSWORD), ("stranger", "guess")], 71):
+                conn.execute("INSERT OR IGNORE INTO users (id, username, password_hash, created_at) VALUES (?, ?, 'x$y', 0)",
+                             (uid, name))
+                ids[name] = conn.execute(
+                    "INSERT INTO accounts (user_id, site_username, site_password_enc) VALUES (?, ?, ?)",
+                    (uid, fake_site.USER, security.encrypt(password))).lastrowid
+        fake_site.MENU["1405/08/06"] = {"ناهار": {"foods": ["قیمه"], "reserved": "قیمه"}}
+        w = Worker()
+        w.browser = self.browser
+        w.throttles = {aid: Throttle(0.01, 0.01, 0, 1000, 100) for aid in ids.values()}
+        for t in w.throttles.values():
+            t._min = t._step = 0.01
+
+        async def check(name, uid):
+            self.assertTrue(w.check_sale(uid, ids[name], "1405/08/06", "ناهار"))
+            while w.busy(uid):
+                await asyncio.sleep(0.05)
+            return w.ops[uid]["state"]
+
+        with mock.patch.object(captcha, "ocr", return_value=fake_site.CAPTCHA):
+            # The owner's panel sells the meal.
+            w.sell_to_basket(71, ids["owner"], "1405/08/06", ["ناهار"])
+            while w.busy(71):
+                await asyncio.sleep(0.05)
+            self.assertEqual(w.ops[71]["state"], "ok", w.ops[71]["message"])
+            # A site error page after sending a wrong password is no login.
+            fake_site.state["login_error_page"] = True
+            try:
+                await check("stranger", 73)
+                with self.assertRaises(SiteError):
+                    await w.verify_site_login(fake_site.USER, "guess")
+            finally:
+                fake_site.state.pop("login_error_page")
+            self.assertNotEqual(db.site_of(ids["stranger"]), db.site_of(ids["owner"]))
+            self.assertEqual(await check("stranger", 73), "error")
+            self.assertNotEqual(db.site_of(ids["stranger"]), db.site_of(ids["owner"]))
+            self.assertEqual(db.sales(ids["stranger"], "1405/08/01"), {})
+            # The right password, really signed in: one account from now on, also for the session.
+            self.assertEqual(db.sales(ids["copy"], "1405/08/01"), {})
+            self.assertEqual(await check("copy", 72), "ok")
+            self.assertEqual(db.site_of(ids["copy"]), db.site_of(ids["owner"]))
+            self.assertEqual(db.sales(ids["copy"], "1405/08/01")["1405/08/06"]["ناهار"]["status"], "listed")
+            self.assertIs(w.throttle(ids["copy"]), w.throttle(ids["owner"]))
+            self.assertIsNot(w.throttle(ids["stranger"]), w.throttle(ids["owner"]))
+            logins = len(w.throttle(ids["owner"])._logins)
+            self.assertEqual(logins, 2)  # both copies' logins count
+            self.assertEqual(await check("copy", 72), "ok")  # on the owner's session
+            self.assertEqual(len(w.throttle(ids["owner"])._logins), logins)
+            # Each sees the other's ops.
+            self.assertEqual({o["id"] for o in w.user_ops(71)}, {o["id"] for o in w.user_ops(72)})
+            self.assertFalse({o["id"] for o in w.user_ops(73)} & {o["id"] for o in w.user_ops(71)})
+        for context, _ in w.sessions.values():
+            await context.close()
+        with db.tx() as conn:
+            conn.execute("DELETE FROM users WHERE id IN (71, 72, 73)")
+
     async def test_ops_queue_per_account_and_run_accounts_in_parallel(self):
         from unittest import mock
 
@@ -678,6 +745,13 @@ class FakeSiteTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(w.start_op(1, "اول", job("a1"), account_id=31))
             self.assertTrue(w.start_op(1, "دوم", job("a2"), account_id=31))
             self.assertFalse(w.start_op(1, "دوم", job("a2"), account_id=31))  # same op already waiting
+            with db.tx() as conn:  # another user's copy of account 31: the same queue
+                conn.execute("INSERT OR IGNORE INTO users (id, username, password_hash, created_at) VALUES (61, 'q', 'x$y', 0)")
+                conn.execute("INSERT INTO accounts (id, user_id, site_username, site_password_enc) VALUES (34, 61, '31', 'e')")
+            db.verify_account(31, "31", "e")
+            db.verify_account(34, "31", "e")
+            self.assertFalse(w.start_op(61, "دوم", job("a2"), account_id=34))
+            self.assertEqual(w._pending_ops(34), w._pending_ops(31))
             self.assertTrue(w.start_op(1, "سوم", job("b1"), account_id=32))
             await asyncio.sleep(0.3)
             states = {op["title"]: op["state"] for op in w.user_ops(1)}
@@ -1119,6 +1193,231 @@ class UnitTest(unittest.TestCase):
         self.assertIsNone(web._uid(req))
         self.assertFalse(security.verify_password(db.LEAKED_ADMIN_PASSWORD, db.LOCKED))
 
+    def _accounts(self, *rows):
+        """Fresh users 1, 2, ... each with one account (student number, password)."""
+        from app import security
+
+        config.SECRET_KEY = config.SECRET_KEY or "test-secret"
+        out = []
+        with db.tx() as c:
+            c.execute("DELETE FROM users")
+            for uid, (number, password) in enumerate(rows, 1):
+                c.execute("INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, 'x$y', 0)", (uid, f"u{uid}"))
+                enc = security.encrypt(password)
+                out.append((c.execute("INSERT INTO accounts (user_id, site_username, site_password_enc) VALUES (?, ?, ?)",
+                                      (uid, number, enc)).lastrowid, number, enc))
+        return out
+
+    def test_copies_of_a_site_account_share_everything(self):
+        from app import security
+
+        a, b, other = self._accounts(("700", "pw"), ("700", "pw"), ("700", "wrong"))
+        day = "1405/09/10"
+        db.save_sale(a[0], day, "ناهار", "listed", "قیمه")
+        with db.tx() as c:
+            c.execute("UPDATE accounts SET auto_basket = 1, auto_basket_lead = 30 WHERE id = ?", (a[0],))
+        db.verify_account(*a)
+        self.assertEqual(db.sales(b[0], day), {})  # the same number and password isn't enough
+        db.verify_account(b[0], "700", "older value")  # details changed meanwhile: nothing
+        self.assertEqual(db.copies_of(b[0]), [b[0]])
+        db.verify_account(*b)
+        self.assertEqual(db.copies_of(b[0]), [a[0], b[0]])
+        self.assertEqual(db.sales(b[0], day)[day]["ناهار"]["status"], "listed")
+        db.save_reservations(b[0], {day: {"شام": "کوکو"}})
+        self.assertEqual(db.reservations(a[0], day), {day: {"شام": "کوکو"}})
+
+        def col(acc, name):
+            with db.tx() as c:
+                return c.execute(f"SELECT {name} FROM accounts WHERE id = ?", (acc[0],)).fetchone()[0]
+
+        self.assertEqual((col(b, "auto_basket"), col(b, "auto_basket_lead")), (1, 30))
+        with db.tx() as c:
+            c.execute("UPDATE accounts SET credit = '5', auto_basket_lead = 45 WHERE id = ?", (b[0],))
+        self.assertEqual((col(a, "credit"), col(a, "auto_basket_lead"), col(other, "credit")), ("5", 45, ""))
+        db.log(2, "گزارش", account_id=b[0])
+        with db.tx() as c:
+            sites = [r[0] for r in c.execute("SELECT site_id FROM logs WHERE message = 'گزارش'")]
+        self.assertEqual(sites, [db.site_of(a[0])])
+
+        # A changed password takes the copy out at once (with the data it had) until it has worked.
+        new = security.encrypt("new")
+        with db.tx() as c:
+            c.execute("UPDATE accounts SET site_password_enc = ? WHERE id = ?", (new, b[0]))
+        self.assertEqual(db.copies_of(b[0]), [b[0]])
+        db.save_sale(a[0], day, "شام", "listed")
+        self.assertEqual(set(db.sales(b[0], day)[day]), {"ناهار"})
+        # It worked, so the other's password is the old one: they don't see anything new.
+        db.verify_account(b[0], "700", new)
+        self.assertEqual(db.copies_of(a[0]), [a[0]])
+        with db.tx() as c:
+            c.execute("UPDATE accounts SET site_password_enc = ? WHERE id = ?", (new, a[0]))
+        db.verify_account(a[0], "700", new)
+        self.assertEqual(db.copies_of(a[0]), [a[0], b[0]])
+        self.assertEqual(set(db.sales(b[0], day)[day]), {"ناهار", "شام"})
+
+        # A wrong password holds for all copies; nobody can join until it works again.
+        db.set_login_state(a[0], False, "رمز")
+        self.assertEqual((col(a, "login_state"), col(b, "login_state")), ("error", "error"))
+        with db.tx() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM site_accounts WHERE site_username = '700'").fetchone()[0], 0)
+        db.verify_account(b[0], "700", new)
+
+        # Taking over someone's number in an account that has signed in gets nothing.
+        x, y = self._accounts(("701", "mine"), ("702", "theirs"))
+        db.verify_account(*x)
+        db.verify_account(*y)
+        db.save_sale(x[0], day, "ناهار", "listed")
+        db.save_sale(y[0], day, "شام", "listed")
+        db.set_login_state(x[0], True)
+        with db.tx() as c:
+            c.execute("UPDATE accounts SET site_username = '702' WHERE id = ?", (x[0],))
+        self.assertEqual((db.copies_of(x[0]), db.sales(x[0], day), col(x, "login_state")), ([x[0]], {}, ""))
+        # A deleted copy leaves the data to the others; the last one takes it away, and ids aren't reused.
+        a, b = self._accounts(("703", "pw"), ("703", "pw"))
+        db.verify_account(*a)
+        db.verify_account(*b)
+        db.save_sale(a[0], day, "ناهار", "listed")
+        site = db.site_of(a[0])
+        with db.tx() as c:
+            c.execute("DELETE FROM users WHERE id = 1")
+        self.assertIn(day, db.sales(b[0], day))
+        with db.tx() as c:
+            c.execute("DELETE FROM accounts")
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM basket_sales").fetchone()[0], 0)
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM site_accounts").fetchone()[0], 0)
+        self.assertGreater(db.site_of(self._accounts(("704", "pw"))[0][0]), site)
+
+    def test_dashboard_reports_and_jobs_of_a_shared_account(self):
+        from starlette.requests import Request
+
+        from app import jalali, web
+
+        a, b, other = self._accounts(("710", "pw"), ("710", "pw"), ("710", "wrong"))
+        db.verify_account(*a)
+        db.verify_account(*b)
+        with db.tx() as c:
+            c.execute("UPDATE accounts SET reservations_at = 1")
+        db.log(1, "گزارش مشترک", account_id=a[0])
+        db.log(1, "گزارش شخصی")
+        web._add_jobs(1, a[0], [(jalali.today_str(), "شام", "غذای مشترک")])
+
+        def page(uid):
+            res = asyncio.run(web.dashboard(Request({
+                "type": "http", "method": "GET", "path": "/", "query_string": b"", "headers": [],
+                "session": {"uid": uid}, "scheme": "http", "server": ("test", 80), "root_path": ""})))
+            return res.body.decode()
+
+        body = page(2)
+        for text in ("گزارش مشترک", "غذای مشترک", "این حساب در 2 پنل ثبت شده"):
+            self.assertIn(text, body)
+        self.assertNotIn("گزارش شخصی", body)
+        body = page(3)
+        for text in ("گزارش مشترک", "غذای مشترک", "پنل ثبت شده"):
+            self.assertNotIn(text, body)
+
+        def status():
+            with db.tx() as c:
+                return c.execute("SELECT status FROM jobs").fetchone()[0]
+
+        with db.tx() as c:
+            job = c.execute("SELECT id FROM jobs").fetchone()[0]
+        web.job_action(Request({"type": "http", "session": {"uid": 3}}), job, "stop", 0)
+        self.assertEqual(status(), "active")
+        web.job_action(Request({"type": "http", "session": {"uid": 2}}), job, "stop", 0)
+        self.assertEqual(status(), "stopped")
+        # Saving the same password again keeps the account shared.
+        web.save_account(Request({"type": "http", "session": {"uid": 2}}), site_username="710", display_name="",
+                         account_id=b[0], **{"site_" + "password": "pw"})
+        self.assertEqual(db.copies_of(b[0]), [a[0], b[0]])
+
+    def test_limits_are_shared_and_never_forgotten(self):
+        from app.worker import Worker
+
+        a, b = self._accounts(("720", "pw"), ("720", "pw"))
+        w = Worker()
+        ta, tb = w.throttle(a[0]), w.throttle(b[0])
+        self.assertIsNot(ta, tb)
+        ta.login_attempt()
+        tb.login_attempt()
+        db.verify_account(*a)
+        db.verify_account(*b)
+        shared = w.throttle(b[0])
+        self.assertIs(shared, w.throttle(a[0]))
+        self.assertEqual(len(shared._logins), 2)
+        tb.login_attempt()  # a run that still holds the old object counts too
+        self.assertEqual(w.get_throttle_stats(a[0])["logins"], 3)
+        with db.tx() as c:
+            c.execute("UPDATE accounts SET site_username = '721' WHERE id = ?", (b[0],))
+        own = w.throttle(b[0])
+        self.assertIsNot(own, w.throttle(a[0]))
+        self.assertEqual((len(own._logins), len(w.throttle(a[0])._logins)), (3, 3))
+
+    def test_upgrade_joins_existing_copies(self):
+        import sqlite3
+        from unittest import mock
+
+        from app import security
+
+        config.SECRET_KEY = config.SECRET_KEY or "test-secret"
+        path = Path(tempfile.mkdtemp()) / "old.db"
+        old = db.SCHEMA.replace("site_id INTEGER NOT NULL REFERENCES site_accounts(id)",
+                                "account_id INTEGER NOT NULL REFERENCES accounts(id)")
+        old = old.replace("PRIMARY KEY (site_id,", "PRIMARY KEY (account_id,")
+        start = old.index("CREATE TABLE IF NOT EXISTS site_accounts")
+        old = old[:start] + old[old.index(");", start) + 2:]
+        conn = sqlite3.connect(path)
+        conn.executescript(old)
+        for table, column, definition in db.MIGRATIONS:
+            if column != "site_id" and column not in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        enc = lambda: security.encrypt("pw")
+        rows = [  # id, number, password, login state, auto_basket, lead, auto_reserve, meals, last, dinner priority, credit at
+            (1, "800", enc(), "ok", 0, 20, 1, "ناهار,شام", "1405/09/07", "", 5),
+            (2, "800", enc(), "ok", 1, 30, 1, "صبحانه,ناهار", "1405/09/14", "کباب", 9),
+            (3, "800", security.encrypt("other"), "ok", 0, 20, 0, "ناهار", "", "", 99),
+            (4, "800", enc(), "error", 0, 20, 0, "ناهار", "", "", 99),
+            (5, "801", enc(), "ok", 0, 20, 0, "ناهار", "", "", 1),
+        ]
+        for r in rows:
+            conn.execute("INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, 'x$y', 0)", (r[0], f"u{r[0]}"))
+            conn.execute(
+                "INSERT INTO accounts (id, user_id, site_username, site_password_enc, login_state, auto_basket, auto_basket_lead, "
+                "auto_reserve, auto_reserve_meals, last_auto_reserve, priority_dinner, credit_updated_at, credit) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (r[0], r[0], *r[1:], f"credit {r[0]}"))
+        d = "1405/09/10"
+        sale = "INSERT INTO basket_sales (account_id, date, meal, food, status, created_at, checked_at) VALUES (?, ?, ?, '', ?, 0, ?)"
+        conn.execute(sale, (1, d, "ناهار", "listed", 10))
+        conn.execute(sale, (2, d, "ناهار", "sold", 20))
+        conn.execute(sale, (1, d, "شام", "sold", 5))  # reserved again since
+        conn.execute(sale, (3, d, "صبحانه", "listed", 5))
+        for aid, data, at in ((1, '{"شام": "کهنه"}', 1), (2, '{"شام": "کوکو", "ناهار": ""}', 8)):
+            conn.execute("INSERT INTO reservations (account_id, date, data, fetched_at) VALUES (?, ?, ?, ?)", (aid, d, data, at))
+        run = "INSERT INTO auto_basket_runs (account_id, date, meal, status, ends_at, checked_at) VALUES (?, ?, 'ناهار', ?, 1, ?)"
+        conn.execute(run, (1, d, "skipped", 50))
+        conn.execute(run, (2, d, "sold", 40))
+        conn.execute("INSERT INTO basket_buys VALUES (5, ?, 'شام', 'آش', 1)", (d,))
+        conn.commit()
+        conn.close()
+
+        with mock.patch.object(config, "DB_PATH", path):
+            db.init()
+            db.init()  # again at the next start: nothing more happens
+            self.assertEqual([db.copies_of(i) for i in (1, 2, 3, 4, 5)], [[1, 2], [1, 2], [3], [4], [5]])
+            sales = db.sales(1, d)[d]
+            self.assertEqual({m: v["status"] for m, v in sales.items()}, {"ناهار": "sold"})
+            self.assertEqual(db.reservations(1, d), {d: {"شام": "کوکو"}})
+            self.assertEqual([(r["status"], r["checked_at"]) for r in db.auto_runs(2)], [("sold", 40)])
+            self.assertEqual((set(db.sales(3, d)[d]), db.sales(4, d)), ({"صبحانه"}, {}))
+            self.assertEqual(db.basket_buys(5, d), {d: {"شام": "آش"}})
+            with db.tx() as c:
+                got = {tuple(r) for r in c.execute(
+                    "SELECT auto_basket, auto_basket_lead, auto_reserve, auto_reserve_meals, last_auto_reserve, "
+                    "priority_dinner, credit FROM accounts WHERE id IN (1, 2)")}
+                # Nobody new can join them before a real login.
+                self.assertEqual(c.execute("SELECT COUNT(*) FROM site_accounts WHERE site_username IS NOT NULL").fetchone()[0], 0)
+                self.assertEqual(c.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(got, {(1, 30, 1, "صبحانه,ناهار,شام", "1405/09/14", "کباب", "credit 2")})
+
     def test_account_status_is_per_account(self):
         from app import web
 
@@ -1258,7 +1557,7 @@ class UnitTest(unittest.TestCase):
         self.assertEqual(db.reservations(aid, today)[today]["شام"], "ماکارونی,ترشی")
         self.assertNotIn("شام", db.sales(aid, today).get(today, {}))
         with db.tx() as c:
-            c.execute("DELETE FROM basket_buys WHERE account_id = ?", (aid,))
+            c.execute(f"DELETE FROM basket_buys WHERE site_id = {db.SITE}", (aid,))
         db.save_reservations(aid, {today: {"ناهار": "قیمه"}})
         self.assertIn('value="ناهار|قیمه">', body)
         Worker._record_sale(aid, today, "ناهار", {"state": "reserved", "status": "", "food": "", "price": ""})

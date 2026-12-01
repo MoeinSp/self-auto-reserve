@@ -97,6 +97,22 @@ class Throttle:
         other._hits, other._logins = self._hits, self._logins
         return other
 
+    def absorb(self, other: "Throttle") -> None:
+        """Count `other`'s past requests and logins here too, and share the counters from now on."""
+        for name in ("_hits", "_logins"):
+            mine = getattr(self, name)
+            both = sorted({*mine, *getattr(other, name)})
+            mine.clear()
+            mine.extend(both)
+            setattr(other, name, mine)
+        self._last = max(self._last, other._last)
+
+    def copy(self) -> "Throttle":
+        """The same history with separate counters from now on."""
+        other = self.lane()
+        other._hits, other._logins, other._last = deque(self._hits), deque(self._logins), self._last
+        return other
+
     async def wait(self, step: bool = False, interval: float | None = None) -> None:
         """Call before every request (page load / postback) to the site.
 

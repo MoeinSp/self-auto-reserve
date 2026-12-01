@@ -103,22 +103,25 @@ class Worker:
 
     def __init__(self):
         self.PAYMENT_SESSIONS = PAYMENT_SESSIONS
-        self.tasks: dict[int, asyncio.Task] = {}  # account_id -> task
+        # Copies of one site account (see "shared site accounts" in db.py) share one basket
+        # task, queue, session and rate limit: "site id" below is db.site_of(account_id).
+        self.tasks: dict[int, asyncio.Task] = {}  # site id -> task
+        self.task_accounts: dict[int, int] = {}  # site id -> the account its task signs in with
         self.throttles: dict[int, Throttle] = {}  # account_id -> Throttle
         # On-demand operations (login test, sell, reserve, ...) shown on the dashboard. They are
         # queued: one at a time per account (they share its site session), accounts in parallel.
         self.ops: dict[int, dict] = {}  # user_id -> the op started last
         self.op_list: dict[int, list[dict]] = {}  # user_id -> recent ops, oldest first
-        self.account_locks: dict[int, asyncio.Lock] = {}  # account_id -> lock held while an op runs
+        self.account_locks: dict[int, asyncio.Lock] = {}  # site id -> lock held while an op runs
         self.reservation_checked: dict[int, float] = {}  # job id -> monotonic time of last check
         self.menu_refreshing = False  # one shared week-menu refresh at a time
         self.menu_auto_tried = 0.0  # time of the last scheduled refresh attempt
         self.login_throttles: dict[str, Throttle] = {}  # student number -> Throttle, for sign-in with site account
-        self.auto_reserve_tried: dict[int, float] = {}  # account id -> time of the last scheduled auto-reserve
-        self.auto_basket_tried: dict[tuple, float] = {}  # (step, account, date, meal) -> time of the last try
+        self.auto_reserve_tried: dict[int, float] = {}  # site id -> time of the last scheduled auto-reserve
+        self.auto_basket_tried: dict[tuple, float] = {}  # (step, site id, date, meal) -> time of the last try
         self.credit_reading: set[int] = set()  # accounts with a scheduled credit read running
-        self.sessions: dict[int, tuple] = {}  # account id -> (logged-in BrowserContext, last use), see _lend_session
-        self.session_users: dict[int, int] = {}  # account id -> runs using its kept session right now
+        self.sessions: dict[int, tuple] = {}  # site id -> (logged-in BrowserContext, last use), see _lend_session
+        self.session_users: dict[int, int] = {}  # site id -> runs using its kept session right now
         self._pw = None
         self.browser = None
 
@@ -140,17 +143,16 @@ class Worker:
         while True:
             try:
                 with db.tx() as c:
-                    active_accounts = [
-                        r["account_id"]
-                        for r in c.execute(
-                            "SELECT DISTINCT j.account_id FROM jobs j JOIN accounts a ON a.id = j.account_id "
-                            "WHERE j.status = 'active' AND j.account_id IS NOT NULL"
-                        )
-                    ]
-                for aid in active_accounts:
-                    task = self.tasks.get(aid)
+                    active_sites = c.execute(
+                        "SELECT a.site_id, MIN(a.id) AS account_id FROM jobs j JOIN accounts a ON a.id = j.account_id "
+                        "WHERE j.status = 'active' GROUP BY a.site_id"
+                    ).fetchall()
+                for row in active_sites:
+                    site = row["site_id"]
+                    task = self.tasks.get(site)
                     if task is None or task.done():
-                        self.tasks[aid] = asyncio.create_task(self._run_account(aid))
+                        self.task_accounts[site] = row["account_id"]
+                        self.tasks[site] = asyncio.create_task(self._run_account(row["account_id"]))
 
                 self._auto_refresh_week_menu()
                 self._due_credit_reads()
@@ -165,18 +167,22 @@ class Worker:
                     if next_week:
                         target_week = next_week[0]["date"]
                         with db.tx() as c:
+                            # Once per site account; not with an old password while a copy with the right one exists.
                             auto_accounts = c.execute(
-                                "SELECT * FROM accounts WHERE auto_reserve = 1 AND (last_auto_reserve != ? OR last_auto_reserve IS NULL)",
+                                "SELECT MIN(id) AS id, user_id, site_id FROM accounts a WHERE auto_reserve = 1 "
+                                "AND (last_auto_reserve != ? OR last_auto_reserve IS NULL) "
+                                "AND NOT (login_state = 'error' AND EXISTS (SELECT 1 FROM site_accounts s "
+                                "WHERE s.site_username = a.site_username AND s.id != a.site_id)) GROUP BY site_id",
                                 (target_week,),
                             ).fetchall()
                         for acc_row in auto_accounts:
-                            aid = acc_row["id"]
+                            aid, site = acc_row["id"], acc_row["site_id"]
                             uid = acc_row["user_id"]
                             # A failed run is retried at most once an hour, not on every loop (logins can get the account banned).
-                            if time.time() - self.auto_reserve_tried.get(aid, 0) < AUTO_RESERVE_RETRY:
+                            if time.time() - self.auto_reserve_tried.get(site, 0) < AUTO_RESERVE_RETRY:
                                 continue
                             if not self.busy(uid) and self.run_auto_reserve(uid, aid, target_week):
-                                self.auto_reserve_tried[aid] = time.time()
+                                self.auto_reserve_tried[site] = time.time()
             except Exception:
                 log.exception("supervisor error")
             await asyncio.sleep(5)
@@ -194,13 +200,38 @@ class Worker:
         client = CullinanClient(self.browser, username, password, throttle.lane(), solve)
         try:
             await asyncio.wait_for(client.login(), 120)
+            if not client.login_proven:  # e.g. an error page: no login form, but nobody signed in either
+                raise SiteError("سایت ورود را تأیید نکرد")
             return await client.read_profile()
         finally:
             await client.close()
 
     def throttle(self, account_id: int) -> Throttle:
-        # Kept across task restarts so limits survive a job being re-created.
-        return self.throttles.setdefault(account_id, Throttle())
+        """The rate limit of the account's site account. Kept across task restarts so limits
+        survive a job being re-created; no request or login so far is ever forgotten when
+        copies of a site account start or stop sharing it."""
+        copies = db.copies_of(account_id)
+        for aid in copies:
+            own = self.throttles.get(aid)
+            if own and any(t is own and other not in copies for other, t in list(self.throttles.items())):
+                self.throttles[aid] = own.copy()
+        shared = next((self.throttles[aid] for aid in copies if aid in self.throttles), None) or Throttle()
+        for aid in copies:
+            own = self.throttles.get(aid)
+            if own and own is not shared:
+                shared.absorb(own)
+            self.throttles[aid] = shared
+        return shared
+
+    def cancel_task(self, account_id: int) -> None:
+        """Stop basket tasks that sign in with this account (its details changed or it was
+        deleted); the supervisor starts them again if there is still work."""
+        for site, aid in list(self.task_accounts.items()):
+            if aid == account_id:
+                del self.task_accounts[site]
+                task = self.tasks.pop(site, None)
+                if task:
+                    task.cancel()
 
     def reset_throttle(self, account_id: int | None = None) -> int:
         """Reset rate limits for one account or all accounts."""
@@ -218,8 +249,7 @@ class Worker:
         return count
 
     def get_throttle_stats(self, account_id: int) -> dict:
-        t = self.throttles.get(account_id)
-        return (t or Throttle()).stats()
+        return self.throttle(account_id).stats() if account_id else Throttle().stats()
 
     def client_for(self, account_id: int, own_lane: bool = False) -> CullinanClient:
         with db.tx() as c:
@@ -237,11 +267,12 @@ class Worker:
                     return code
                 if attempt < captcha.config.CAPTCHA_OCR_TRIES:
                     return None
-            db.log(user_id, f"کپچای حساب «{acc_label}» خوانده نشد؛ لطفاً در پنل واردش کن", "warn")
+            db.log(user_id, f"کپچای حساب «{acc_label}» خوانده نشد؛ لطفاً در پنل واردش کن", "warn", account_id=account_id)
             return await captcha.manual.ask(user_id, png)
 
         def on_message(title: str, text: str, date: str) -> None:
-            db.log(user_id, f"✉️ نامهٔ سلف برای «{acc_label}» ({date}) باز شد: «{title}» {text[:1500]}".strip(), "warn")
+            db.log(user_id, f"✉️ نامهٔ سلف برای «{acc_label}» ({date}) باز شد: «{title}» {text[:1500]}".strip(), "warn",
+                   account_id=account_id)
 
         throttle = self.throttle(account_id)
         client = CullinanClient(
@@ -249,6 +280,8 @@ class Worker:
             throttle.lane() if own_lane else throttle, solve,
         )
         client.on_message = on_message
+        client.site_id = acc["site_id"]
+        client.on_login = lambda: db.verify_account(account_id, acc["site_username"], acc["site_password_enc"])
         return client
 
     # ---------------------------------------------------- kept site sessions
@@ -259,29 +292,32 @@ class Worker:
     async def _lend_session(self, account_id: int, client: CullinanClient) -> None:
         """Give `client` the account's shared session (made now if there is none or it went idle)."""
         client.keep_context = True
-        kept = self.sessions.get(account_id)
-        if kept and not self.session_users.get(account_id) and time.time() - kept[1] >= SESSION_IDLE:
-            del self.sessions[account_id]
+        # The site account of the credentials this client has, even if they change meanwhile.
+        site = client.session_key = client.site_id or db.site_of(account_id)
+        kept = self.sessions.get(site)
+        if kept and not self.session_users.get(site) and time.time() - kept[1] >= SESSION_IDLE:
+            del self.sessions[site]
             await self._close_context(kept[0])
             kept = None
         if kept is None:
-            kept = self.sessions[account_id] = (await client._new_context(), time.time())
+            kept = self.sessions[site] = (await client._new_context(), time.time())
         client.context = kept[0]
-        self.session_users[account_id] = self.session_users.get(account_id, 0) + 1
+        self.session_users[site] = self.session_users.get(site, 0) + 1
 
     async def _return_session(self, account_id: int, client: CullinanClient, keep: bool = True) -> None:
         """Close the client's tab; the session stays for the next run unless the login failed."""
         await client.close()
-        self.session_users[account_id] = max(0, self.session_users.get(account_id, 1) - 1)
-        context, kept = client.context, self.sessions.get(account_id)
+        site = client.session_key
+        self.session_users[site] = max(0, self.session_users.get(site, 1) - 1)
+        context, kept = client.context, self.sessions.get(site)
         if context is None:
             return
         if kept and kept[0] is context:
             if keep:
-                self.sessions[account_id] = (context, time.time())
+                self.sessions[site] = (context, time.time())
                 return
-            del self.sessions[account_id]  # nobody should use this session again
-            if self.session_users.get(account_id):
+            del self.sessions[site]  # nobody should use this session again
+            if self.session_users.get(site):
                 return  # still open in another run's tab; closed when that one ends
         await self._close_context(context)
 
@@ -294,9 +330,9 @@ class Worker:
 
     def _drop_idle_sessions(self) -> None:
         now = time.time()
-        for aid, (context, used) in list(self.sessions.items()):
-            if not self.session_users.get(aid) and now - used >= SESSION_IDLE:
-                del self.sessions[aid]
+        for site, (context, used) in list(self.sessions.items()):
+            if not self.session_users.get(site) and now - used >= SESSION_IDLE:
+                del self.sessions[site]
                 asyncio.get_running_loop().create_task(self._close_context(context))
 
     def busy(self, user_id: int) -> bool:
@@ -304,10 +340,15 @@ class Worker:
         return any(op["state"] in ("queued", "running") for op in self.op_list.get(user_id, []))
 
     def user_ops(self, user_id: int, keep: float = 900) -> list[dict]:
-        """Running and queued ops, and those finished in the last `keep` seconds; newest first."""
+        """Running and queued ops, and those finished in the last `keep` seconds; newest first.
+        Includes ops other users started on site accounts this user shares."""
         now = time.time()
-        return [op for op in reversed(self.op_list.get(user_id, []))
-                if op["state"] in ("queued", "running") or now - op.get("finished", now) < keep]
+        with db.tx() as c:
+            shared = {r[0] for r in c.execute(f"SELECT id FROM accounts WHERE id IN {db.SHARED_ACCOUNTS}", (user_id,))}
+        ops = [op for uid, ops in self.op_list.items() for op in ops
+               if (uid == user_id or op["account_id"] in shared)
+               and (op["state"] in ("queued", "running") or now - op.get("finished", now) < keep)]
+        return sorted(ops, key=lambda op: op["queued"], reverse=True)
 
     def start_op(self, user_id: int, title: str, run: Callable[[CullinanClient], Awaitable[str]],
                  account_id: int = 0, key: str = "") -> bool:
@@ -317,9 +358,8 @@ class Worker:
         key = key or title
         if self._op_pending(user_id, account_id, key):
             return False
-        lock = self.account_locks.setdefault(account_id, asyncio.Lock())
-        waiting = lock.locked() or any(
-            o["account_id"] == account_id and o["state"] in ("queued", "running") for o in self.op_list.get(user_id, []))
+        lock = self.account_locks.setdefault(db.site_of(account_id), asyncio.Lock())
+        waiting = lock.locked() or bool(self._pending_ops(account_id))
         op = {
             "id": f"{time.time():.6f}",
             "title": title,
@@ -363,7 +403,7 @@ class Worker:
                 op["state"] = "ok"
                 keep = True
                 db.set_login_state(account_id, True)
-                db.log(user_id, f"{title}: {op['message']}", "success")
+                db.log(user_id, f"{title}: {op['message']}", "success", account_id=account_id)
             except Exception as exc:
                 if not isinstance(exc, (LoginFailed, RateLimited, SiteError, asyncio.TimeoutError)):
                     log.exception("%s failed for user %s (account %s)", title, user_id, account_id)
@@ -371,7 +411,7 @@ class Worker:
                 keep = not isinstance(exc, LoginFailed)  # only a failed login spoils the session
                 if isinstance(exc, LoginFailed):
                     db.set_login_state(account_id, False, op["message"])
-                db.log(user_id, f"{title} ناموفق: {op['message']}", "error")
+                db.log(user_id, f"{title} ناموفق: {op['message']}", "error", account_id=account_id)
             finally:
                 op["finished"] = time.time()
                 if client:
@@ -445,11 +485,11 @@ class Worker:
             if res.get("code"):
                 code = res["code"]
                 msg = f"کد فیش فراموشی برای {meal_label} ({date_label}): {code}"
-                db.log(user_id, f"🎫 {msg}", "info")
+                db.log(user_id, f"🎫 {msg}", "info", account_id=account_id)
                 return msg
             if res.get("success"):
                 msg = res.get("message") or f"فیش فراموشی برای {meal_label} ({date_label}) با موفقیت صادر شد."
-                db.log(user_id, f"🎫 {msg}", "info")
+                db.log(user_id, f"🎫 {msg}", "info", account_id=account_id)
                 return msg
             err_msg = res.get("message") or "فیش فراموشی صادر نشد"
             raise SiteError(f"دریافت فیش برای {meal_label} ({date_label}) ناموفق: {err_msg}")
@@ -476,7 +516,7 @@ class Worker:
 
             summary = "؛ ".join(results) if results else "موردی برای رزرو جدید پیدا نشد یا تمام وعده‌ها از قبل رزرو شده بودند."
             summary += f" ({after})" if after else ""
-            db.log(user_id, f"🤖 رزرو خودکار هفته {target}: {summary}", "info")
+            db.log(user_id, f"🤖 رزرو خودکار هفته {target}: {summary}", "info", account_id=account_id)
             return f"رزرو خودکار هفته {target} انجام شد: {summary}"
 
         return self.start_op(user_id, "رزرو خودکار هفته بعد", run, account_id=account_id)
@@ -577,6 +617,7 @@ class Worker:
     @staticmethod
     def _credit_later(account_id: int) -> None:
         """Read the credit again 1 h and 12 h from now (a meal in the basket sells later)."""
+        account_id = db.copies_of(account_id)[0]  # one read for all copies
         plan = json.loads(db.get_setting(CREDIT_LATER_KEY) or "{}")
         now = time.time()
         plan[str(account_id)] = sorted(set(plan.get(str(account_id), []) + [now + d for d in CREDIT_LATER]))
@@ -610,7 +651,7 @@ class Worker:
             await client.home()
             credit = self._save_credit(client, account_id, await client.read_profile())
             if credit:
-                db.log(acc["user_id"], f"موجودی سلف خودکار استعلام شد: {credit}", "info")
+                db.log(acc["user_id"], f"موجودی سلف خودکار استعلام شد: {credit}", "info", account_id=account_id)
         except Exception as exc:
             log.warning("scheduled credit read failed (account %s): %s", account_id, exc)
         finally:
@@ -667,13 +708,14 @@ class Worker:
         today = jalali.today_str()
         self.auto_basket_tried = {k: t for k, t in self.auto_basket_tried.items() if time.time() - t < 86400}
         with db.tx() as c:
-            accounts = c.execute(
-                "SELECT id, user_id, auto_basket_lead FROM accounts WHERE auto_basket = 1 AND login_state != 'error'"
+            accounts = c.execute(  # once per site account
+                "SELECT MIN(id) AS id, user_id, site_id, auto_basket_lead FROM accounts "
+                "WHERE auto_basket = 1 AND login_state != 'error' GROUP BY site_id"
             ).fetchall()
-            handled = {(r["account_id"], r["meal"]) for r in c.execute(
-                "SELECT account_id, meal FROM auto_basket_runs WHERE date = ?", (today,))}
+            handled = {(r["site_id"], r["meal"]) for r in c.execute(
+                "SELECT site_id, meal FROM auto_basket_runs WHERE date = ?", (today,))}
         for acc in accounts:
-            aid, uid = acc["id"], acc["user_id"]
+            aid, uid, site = acc["id"], acc["user_id"], acc["site_id"]
             meals = auto_basket_meals(now, acc["auto_basket_lead"])
             if not meals:
                 continue
@@ -683,8 +725,8 @@ class Worker:
             # before that (or never), the sale page is asked instead of trusting them.
             stale = time.time() - db.reservation_read_at(aid, today) > jalali.LOCK_DAYS * 86400
             for meal in meals:
-                key = ("list", aid, today, meal)
-                if (aid, meal) in handled or meal in in_basket or not (meal in reserved or stale):
+                key = ("list", site, today, meal)
+                if (site, meal) in handled or meal in in_basket or not (meal in reserved or stale):
                     continue
                 if self._may_try(key) and self.auto_basket(uid, aid, today, meal):
                     self.auto_basket_tried[key] = time.time()
@@ -732,28 +774,29 @@ class Worker:
         now, grace = time.time(), MEAL_GRACE * 60
         with db.tx() as c:
             rows = c.execute(
-                "SELECT r.*, a.user_id FROM auto_basket_runs r JOIN accounts a ON a.id = r.account_id "
+                "SELECT r.*, MIN(a.id) AS account_id, a.user_id FROM auto_basket_runs r JOIN accounts a ON a.site_id = r.site_id "
                 "WHERE r.status = 'listed' AND a.login_state != 'error' AND (r.ends_at + ? <= ? OR "
-                "(r.ends_at <= ? AND r.first_check_at = 0 AND r.listed_at < r.ends_at))", (grace, now, now)
+                "(r.ends_at <= ? AND r.first_check_at = 0 AND r.listed_at < r.ends_at)) "
+                "GROUP BY r.site_id, r.date, r.meal", (grace, now, now)
             ).fetchall()
         for row in rows:
             uid, aid, date, meal = row["user_id"], row["account_id"], row["date"], row["meal"]
             label = f"نتیجهٔ سبد خودکار ({meal} {date})"
             op_key = f"auto-basket-result:{date}:{meal}"
             # The last look has its own spacing: a first look at 14:00 never delays it.
-            key = ("last" if row["first_check_at"] else "result", aid, date, meal)
+            key = ("last" if row["first_check_at"] else "result", row["site_id"], date, meal)
             sale = db.sales(aid, date).get(date, {}).get(meal)
             if not sale:  # the user took it out (or bought the meal again) meanwhile
                 db.finish_auto_run(aid, date, meal, "cancelled", "پیش از پایان مهلت از سبد برداشته شد")
             elif sale["status"] == "sold":  # already seen with «بررسی»
                 db.finish_auto_run(aid, date, meal, "sold")
-                db.log(uid, f"{label}: «{sale['food'] or meal}» فروخته شد", "success")
+                db.log(uid, f"{label}: «{sale['food'] or meal}» فروخته شد", "success", account_id=aid)
             elif self._may_try(key) and not self._op_pending(uid, aid, op_key):
                 if row["tries"] >= AUTO_BASKET_CHECKS and now < row["ends_at"] + grace:
                     continue  # e.g. after restarts: no more looks before the last one is due
                 if row["tries"] >= AUTO_BASKET_CHECKS:
                     db.finish_auto_run(aid, date, meal, "unknown", "سایت جواب نداد")
-                    db.log(uid, f"{label}: بعد از {row['tries']} بار تلاش معلوم نشد؛ در سایت سلف ببین", "warn")
+                    db.log(uid, f"{label}: بعد از {row['tries']} بار تلاش معلوم نشد؛ در سایت سلف ببین", "warn", account_id=aid)
                 elif self.auto_basket_result(uid, aid, date, meal, row["ends_at"], op_key):
                     self.auto_basket_tried[key] = time.time()
                     db.count_auto_check(aid, date, meal)
@@ -799,8 +842,13 @@ class Worker:
         return self.start_op(user_id, f"نتیجهٔ سبد خودکار ({meal})", run, account_id=account_id, key=op_key)
 
     def _op_pending(self, user_id: int, account_id: int, key: str) -> bool:
-        return any(op["key"] == key and op["account_id"] == account_id and op["state"] in ("queued", "running")
-                   for op in self.op_list.get(user_id, []))
+        return any(op["key"] == key for op in self._pending_ops(account_id))
+
+    def _pending_ops(self, account_id: int) -> list[dict]:
+        """Running and queued ops on the account's site account, whoever started them."""
+        copies = db.copies_of(account_id)
+        return [op for ops in self.op_list.values() for op in ops
+                if op["account_id"] in copies and op["state"] in ("queued", "running")]
 
     def save_week_choices(self, user_id: int, account_id: int, changes: dict[str, dict[str, str]]) -> bool:
         """Reserve / change / cancel weekly reservations chosen in the panel, then refresh the table and credit."""
@@ -917,6 +965,7 @@ class Worker:
         if not acc:
             return
         user_id = acc["user_id"]
+        site = acc["site_id"]
         client = self.client_for(account_id)
         await self._lend_session(account_id, client)
         keep = True
@@ -925,15 +974,19 @@ class Worker:
         try:
             while True:
                 with db.tx() as c:
-                    jobs = c.execute(
-                        "SELECT * FROM jobs WHERE account_id = ? AND status = 'active' ORDER BY id",
-                        (account_id,),
+                    jobs = c.execute(  # of all copies of the site account
+                        "SELECT * FROM jobs WHERE account_id IN (SELECT id FROM accounts WHERE site_id = ?) "
+                        "AND status = 'active' ORDER BY id",
+                        (site,),
                     ).fetchall()
                 if not jobs:
                     return
                 today = jalali.today_str()
                 ran = False
                 for row in jobs:
+                    if db.site_of(account_id) != site:  # joined (or left) its other copies: their task goes on
+                        return
+                    user_id = row["user_id"]
                     if row["date"] < today:
                         db.set_job_status(row["id"], "failed", "تاریخ گذشت و غذا پیدا نشد")
                         db.log(user_id, f"کار #{row['id']} منقضی شد", "warn", row["id"])
@@ -969,7 +1022,7 @@ class Worker:
                         db.set_login_state(account_id, False, msg)
                         for j in jobs:
                             db.set_job_status(j["id"], "failed", msg)
-                        db.log(user_id, f"[{acc['display_name'] or acc['site_username']}]: {msg}", "error")
+                        db.log(user_id, f"[{acc['display_name'] or acc['site_username']}]: {msg}", "error", account_id=account_id)
                         keep = False
                         return
                     except RateLimited as exc:
